@@ -15,20 +15,49 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const MANIFEST_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sia.setup.manifest.json"));
 static SHARED: OnceLock<Mutex<AppState>> = OnceLock::new();
+static LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 pub fn shared() -> &'static Mutex<AppState> { SHARED.get().expect("state initialized before UI") }
+
+pub fn log_path() -> &'static std::path::Path {
+    LOG_PATH.get_or_init(|| {
+        // Штатный журнал — рядом с EXE. Если папка только для чтения, уходим в LocalAppData.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let p = dir.join("SiaSetup.log");
+                if std::fs::OpenOptions::new().create(true).append(true).open(&p).is_ok() { return p; }
+            }
+        }
+        let dir = std::env::var("LOCALAPPDATA").map(|x| std::path::PathBuf::from(x).join("SiaGlobe").join("SiaSetup"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("SiaSetup"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("SiaSetup.log")
+    })
+}
+
+pub fn log_dir() -> std::path::PathBuf {
+    log_path().parent().map(|x| x.to_path_buf()).unwrap_or_else(|| std::env::temp_dir())
+}
+
 pub fn log_line(s: &str) {
     use std::io::Write;
-    let Ok(local) = std::env::var("LOCALAPPDATA") else { return; };
-    let dir = std::path::PathBuf::from(local).join("SiaGlobe").join("SiaSetup");
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("SiaSetup.log")) {
-        let _ = writeln!(f, "{} {s}", chrono_stamp());
+    let path = log_path();
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let stamp = local_stamp();
+        for line in s.replace('\r', "").split('\n') {
+            let _ = writeln!(f, "[{stamp}] [pid {}] {line}", std::process::id());
+        }
+        let _ = f.flush();
     }
 }
-fn chrono_stamp() -> String {
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("[{s}]")
+
+fn local_stamp() -> String {
+    unsafe {
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds)
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -78,6 +107,16 @@ fn main() {
         fatal("SiaSetup уже запущен");
         return;
     }
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "?".to_string());
+        log_line(&format!("ПАНИКА: {info} @ {loc}"));
+    }));
+    {
+        let s = shared().lock().unwrap_or_else(|e| e.into_inner());
+        log_line(&format!("=== SiaSetup {} · старт PID {} · exe {} ===", env!("CARGO_PKG_VERSION"), std::process::id(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+        log_line(&format!("Манифест: schema={} bundle={} программ={} зависимостей={}", s.manifest.schema, s.manifest.bundle_id, s.manifest.programs.len(), s.manifest.dependencies.len()));
+        log_line(&format!("Каталог Store: {} · папка установки по умолчанию: {}", s.manifest.store.catalog_url, s.default_dir));
+    }
     if let Some(pos) = args.iter().position(|a| a == "--lang") {
         let l = match args.get(pos + 1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("en") => lang::Lang::En, Some("zh") => lang::Lang::Zh, _ => lang::Lang::Ru,
@@ -99,6 +138,7 @@ fn main() {
         match worker::fetch_live() {
             Ok(map) => {
                 let items: Vec<String> = map.iter().map(|(id, r)| format!("\"{id}\":\"{}\"", r.version)).collect();
+                log_line("CLI --catalog-check: каталог прочитан");
                 println!("{{\"ok\":true,\"programs\":{{{}}}}}", items.join(","));
             }
             Err(e) => { println!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('"', "'").replace('\n', " ")); std::process::exit(3); }
@@ -123,8 +163,8 @@ fn main() {
             println!("{{\"ok\":false,\"error\":\"не все ID найдены во вшитом манифесте\"}}"); std::process::exit(2);
         }
         match worker::headless_install(selected, &base) {
-            Ok((installed, skipped)) => println!("{{\"ok\":true,\"schema\":\"{schema}\",\"installed\":{installed},\"skipped\":{skipped}}}"),
-            Err(e) => { println!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('\\', "/").replace('"', "'").replace('\n', " ")); std::process::exit(5); }
+            Ok((installed, skipped)) => { log_line(&format!("CLI --test-install завершён: installed={installed} skipped={skipped}")); println!("{{\"ok\":true,\"schema\":\"{schema}\",\"installed\":{installed},\"skipped\":{skipped}}}") },
+            Err(e) => { log_line(&format!("CLI --test-install ошибка: {e}")); println!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('\\', "/").replace('"', "'").replace('\n', " ")); std::process::exit(5); }
         }
         return;
     }
@@ -134,6 +174,7 @@ fn main() {
         fatal(&format!("SiaSetup: ошибка окна: {e}"));
         std::process::exit(1);
     }
+    log_line("=== SiaSetup · выход ===");
 }
 
 #[allow(dead_code)]

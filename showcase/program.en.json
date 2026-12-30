@@ -24,6 +24,7 @@
     {"title": "Only required dependencies", "text": ".NET Desktop Runtime 8, .NET Desktop Runtime 10 and WebView2 Runtime are installed only when a selected program requires them."},
     {"title": "Integrity check", "text": "Archive size and SHA-256 are checked before extraction; ZIP is read by a small built-in decoder with path validation and CRC-32."},
     {"title": "Native Win32, three languages", "text": "One compact Rust exe using WinHTTP and comctl32, without .NET or packers. UI switches between RU, EN and 中文."}
+    ,{"title": "Full action journal", "text": "SiaSetup.log is written next to SiaSetup.exe: catalogue and versions, every URL, size and SHA-256, step plan, dependency installer launch commands, PIDs and exit codes, extraction, copied files and errors."}
   ],
   "themes": [
     {"id": "luma-1", "title": "LUMA-1", "preview": "preview-luma-1.webp", "screen": "screen-luma-1.png"}
