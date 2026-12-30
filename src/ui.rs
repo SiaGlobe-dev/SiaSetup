@@ -266,18 +266,18 @@ fn create_child(parent: HWND, class: &str, text: &str, style: u32, exstyle: u32,
 }
 
 fn build_controls(hwnd: HWND) -> Result<(), String> {
-    let (programs, lang_now, default_dir, installed_versions) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.lang, s.default_dir.clone(), s.installed.clone()) };
+    let (programs, lang_now, default_dir, installed_versions, bundle_profile) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.lang, s.default_dir.clone(), s.installed.clone(), s.bundle_profile.clone()) };
     let tr = lang::t(lang_now); let g = gdi();
     let w = px(1502);
     unsafe {
-        let _ = SetWindowTextW(hwnd, wide(&lang::window_title(lang_now)).as_ptr());
+        let _ = SetWindowTextW(hwnd, wide(&lang::window_title(lang_now, &bundle_profile)).as_ptr());
         InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_WIN95_CLASSES });
     }
     // Логотип слева от двухстрочного блока. SS_BITMAP (0x0E): HBITMAP уже
     // растеризован GDI+ под DPI окна; STM_SETIMAGE (0x0172) отдаёт его STATIC.
     let logo = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | 0x0000_000E, 0, ID_LOGO, g.body, g.logo_x, g.logo_y, g.logo_size, g.logo_size)?;
     unsafe { SendMessageW(logo, 0x0172, 0, g.logo as LPARAM); }
-    let _ = create_child(hwnd, "STATIC", "SiaSetup", WS_CHILD | WS_VISIBLE, 0, ID_TITLE, g.title, px(96), px(16), px(700), px(40))?;
+    let _ = create_child(hwnd, "STATIC", lang::bundle_title(lang_now, &bundle_profile), WS_CHILD | WS_VISIBLE, 0, ID_TITLE, g.title, px(96), px(16), px(1000), px(40))?;
     let _ = create_child(hwnd, "STATIC", tr.subtitle, WS_CHILD | WS_VISIBLE, 0, ID_SUBTITLE, g.body, px(98), px(57), px(900), px(28))?;
     let _ = create_child(hwnd, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, ID_LANG, g.body, w - px(196), px(22), px(166), px(300))?;
     let list = create_child(hwnd, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE, ID_LIST, g.body, px(24), px(92), w - px(48), px(410))?;
@@ -555,9 +555,9 @@ thread_local! { static MAIN_HWND: Cell<isize> = const { Cell::new(0) }; }
 
 fn refresh_ui(hwnd: HWND, update_texts: bool) {
     MAIN_HWND.with(|m| m.set(hwnd as isize));
-    let (installing, ready, lang_now, overall, programs, live, show_retry, cancel_requested) = {
+    let (installing, ready, lang_now, overall, programs, live, show_retry, cancel_requested, bundle_profile) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
-        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading, s.cancel_requested)
+        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading, s.cancel_requested, s.bundle_profile.clone())
     };
     let tr = lang::t(lang_now);
     let selected = checked_rows(hwnd).len();
@@ -591,7 +591,7 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
     set_text(ctrl(hwnd, ID_SOURCE_LINK), &source_text);
     if update_texts {
         let _ = programs;
-        unsafe { let _ = SetWindowTextW(hwnd, wide(&lang::window_title(lang_now)).as_ptr()); }
+        unsafe { let _ = SetWindowTextW(hwnd, wide(&lang::window_title(lang_now, &bundle_profile)).as_ptr()); set_text(ctrl(hwnd, ID_TITLE), lang::bundle_title(lang_now, &bundle_profile)); }
         refresh_column_headers(hwnd, lang_now);
     }
 }
@@ -1032,7 +1032,7 @@ pub fn run_ui() -> Result<(), String> {
     init_common_controls();
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
     let brush_bg = unsafe { CreateSolidBrush(bg_cream()) };
-    let (initial_programs, default_dir, initial_lang) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.default_dir.clone(), s.lang) };
+    let (initial_programs, default_dir, initial_lang, initial_profile) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.default_dir.clone(), s.lang, s.bundle_profile.clone()) };
     if CLASS_REGISTERED.set(()).is_ok() {
         let class_name = wide("SiaSetupWindow");
         let cursor = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) };
@@ -1043,7 +1043,7 @@ pub fn run_ui() -> Result<(), String> {
         if unsafe { RegisterClassW(&wc) } == 0 { return Err("RegisterClassW не удался".to_string()); }
     }
     let class_name = wide("SiaSetupWindow");
-    let title = wide(&lang::window_title(initial_lang));
+    let title = wide(&lang::window_title(initial_lang, &initial_profile));
     let requested = TEST_DPI.load(Ordering::Relaxed);
     let dpi = if requested > 0 { requested } else { unsafe { GetDpiForSystem() } };
     DPI.store(dpi.max(96), Ordering::Relaxed);

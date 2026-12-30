@@ -586,7 +586,8 @@ fn launch_resumed(plan: &RelaunchPlan) -> Result<u32, String> {
     let lang = match plan.lang { crate::lang::Lang::Ru => "ru", crate::lang::Lang::En => "en", crate::lang::Lang::Zh => "zh" };
     let mut command = Command::new(&plan.exe);
     if let Some(parent) = plan.exe.parent() { command.current_dir(parent); }
-    command.arg("--resume-after-self-update").arg(&plan.base).arg(plan.remaining.join(",")).arg("--lang").arg(lang);
+    let bundle = lock().bundle_profile.clone();
+    command.arg("--resume-after-self-update").arg(&plan.base).arg(plan.remaining.join(",")).arg("--lang").arg(lang).arg("--bundle").arg(&bundle);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;

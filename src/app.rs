@@ -61,6 +61,7 @@ pub enum SelfState {
 
 pub struct AppState {
     pub manifest: Manifest,
+    pub bundle_profile: String,
     pub default_dir: String,
     pub install_dir: String,
     pub lang: Lang,
@@ -91,7 +92,7 @@ impl AppState {
         // умное состояние после ответа каталога и проверки целевой копии.
         let checked = manifest.programs.iter().map(|p| p.id != "SiaSetup").collect();
         let installed = manifest.programs.iter().map(|p| crate::worker::installed_version_for(std::path::Path::new(&default_dir), p)).collect();
-        Self { manifest, default_dir: default_dir.clone(), install_dir: default_dir, checked,
+        Self { manifest, bundle_profile: "base".to_string(), default_dir: default_dir.clone(), install_dir: default_dir, checked,
                installed,
                installed_this_run: Vec::new(),
                self_status: None, self_in_place_updated: false, restarting: false, resumed_after_self_update: false,

@@ -51,8 +51,24 @@ pub fn t(l: Lang) -> &'static T {
     }
 }
 
-pub fn window_title(l: Lang) -> String {
-    t(l).window_title.replacen("{}", env!("CARGO_PKG_VERSION"), 1)
+pub fn bundle_title(l: Lang, profile: &str) -> &'static str {
+    match (profile, l) {
+        ("plc", Lang::Ru) => "SiaSetup · Основные программы SiaPLC",
+        ("plc", Lang::En) => "SiaSetup · Core SiaPLC Programs",
+        ("plc", Lang::Zh) => "SiaSetup · 主要程序 SiaPLC",
+        ("sys", Lang::Ru) => "SiaSetup · Системные утилиты SiaGlobe",
+        ("sys", Lang::En) => "SiaSetup · SiaGlobe System Utilities",
+        ("sys", Lang::Zh) => "SiaSetup · SiaGlobe 系统工具",
+        ("user", Lang::Ru) => "SiaSetup · Пользовательские утилиты",
+        ("user", Lang::En) => "SiaSetup · User Utilities",
+        ("user", Lang::Zh) => "SiaSetup · 用户工具",
+        _ => "SiaSetup",
+    }
+}
+
+pub fn window_title(l: Lang, profile: &str) -> String {
+    let base = t(l).window_title.replacen("{}", env!("CARGO_PKG_VERSION"), 1);
+    if profile == "base" { base } else { format!("{} — {}", bundle_title(l, profile), base) }
 }
 
 static RU: T = T {

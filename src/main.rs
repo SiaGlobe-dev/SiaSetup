@@ -144,14 +144,20 @@ fn fatal(text: &str) {
 }
 
 fn main() {
-    let manifest = match Manifest::parse(MANIFEST_BYTES) {
+    let args: Vec<String> = std::env::args().collect();
+    let mut manifest = match Manifest::parse(MANIFEST_BYTES) {
         Ok(m) => m,
         Err(e) => { fatal(&format!("SiaSetup: повреждён вшитый манифест: {e}")); std::process::exit(2); }
     };
+    let stem = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
+    let mut profile = match stem.as_str() { "siasetup" => "base", "siasetup-siaplc" => "plc", "siasetup-utils-siaglobe" => "sys", "siasetup-utils-user" => "user", _ => "base" }.to_string();
+    if let Some(pos) = args.iter().position(|a| a == "--bundle") { if let Some(v) = args.get(pos + 1) { if ["base", "plc", "sys", "user"].contains(&v.as_str()) { profile = v.clone(); } } }
+    // Диагностика вшитого манифеста всегда показывает полный универсальный набор;
+    // интерфейс и установка работают только с выбранным профилем комплекта.
+    if !args.iter().any(|a| a == "--bundle-info") { manifest.select_bundle(&profile); }
     // Штатное завершение прошлого самообновления: новый exe уже работает,
     // прежняя копия рядом больше не нужна.
     worker::cleanup_old_self();
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bundle-info") {
         bundle_info(&manifest);
         return;
@@ -161,7 +167,9 @@ fn main() {
         return;
     }
     let dir = default_install_dir(&manifest);
-    if SHARED.set(Mutex::new(AppState::new(manifest, dir))).is_err() {
+    let mut state = AppState::new(manifest, dir);
+    state.bundle_profile = profile.clone();
+    if SHARED.set(Mutex::new(state)).is_err() {
         fatal("SiaSetup уже запущен");
         return;
     }

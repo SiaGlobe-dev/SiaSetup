@@ -115,9 +115,6 @@ impl Manifest {
         let m: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("вшитый манифест не разобран: {e}"))?;
         if m.schema != "sia.setup.manifest/1" { return Err(format!("неизвестная схема вшитого манифеста: {}", m.schema)); }
         if m.programs.is_empty() { return Err("вшитый манифест не содержит программ".to_string()); }
-        if m.programs.first().map(|p| p.id.as_str()) != Some("SiaSetup") {
-            return Err("вшитый манифест: первой строкой должен быть SiaSetup".to_string());
-        }
         for p in &m.programs {
             if p.summary.trim().is_empty() || p.stack.trim().is_empty() || p.maturity.trim().is_empty()
                 || (p.deps.is_empty() && p.id != "SiaSetup") {
@@ -128,5 +125,17 @@ impl Manifest {
             }
         }
         Ok(m)
+    }
+
+    /// Оставить в универсальном манифесте только программы выбранного комплекса.
+    pub fn select_bundle(&mut self, profile: &str) {
+        let ids: &[&str] = match profile {
+            "plc" => &["SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio"],
+            "sys" => &["SiaSetup", "SiaAI-Status", "SiaBlank"],
+            "user" => &["SiaTaskRun", "SiaEdit", "SiaMotion"],
+            _ => &["SiaSetup", "SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio"],
+        };
+        self.programs.retain(|p| ids.contains(&p.id.as_str()));
+        self.bundle_id = profile.to_string();
     }
 }
