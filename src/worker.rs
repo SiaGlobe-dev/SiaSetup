@@ -60,9 +60,10 @@ pub fn start_catalog(hwnd: isize) {
 }
 
 pub fn fetch_live() -> Result<LiveCatalog, String> {
-    let (url, wanted, schema) = {
+    let (url, wanted, schema, self_exe) = {
         let s = lock();
-        (s.manifest.store.catalog_url.clone(), s.manifest.programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), s.manifest.store.schema_version)
+        let self_exe = s.manifest.programs.iter().find(|p| p.id == "SiaSetup").map(|p| p.target_rel()).unwrap_or_else(|| "SiaSetup.exe".to_string());
+        (s.manifest.store.catalog_url.clone(), s.manifest.programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), s.manifest.store.schema_version, self_exe)
     };
     crate::download_log_line(&format!("КАТАЛОГ: GET {url} (WinHTTP, HTTPS, лимит 2 МБ)"));
     let bytes = winhttp::get_bytes(&url, 2 * 1024 * 1024).map_err(|e| { crate::download_log_line(&format!("КАТАЛОГ: ошибка GET {url}: {e}")); e })?;
@@ -79,9 +80,23 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
         let downloadable = e.get("downloadable").and_then(|x| x.as_bool()).unwrap_or(false);
         if channel != "release" || !downloadable { return Err(format!("{id}: в Store нет доступного release")); }
         let version = e.get("version").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        let url = e.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        let sha256 = e.get("sha256").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
-        let size = e.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+        let mut url = e.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let mut sha256 = e.get("sha256").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        let mut size = e.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+        // Для строки самоустановки берём именно файл запущенного именного установщика.
+        // Адрес корневой записи указывает на базовый SiaSetup.exe и для именного не подходит.
+        if id == "SiaSetup" {
+            let found = e.get("files").and_then(|x| x.as_array()).and_then(|a| a.iter().find(|f| {
+                f.get("name").and_then(|v| v.as_str()).map(|n| n.eq_ignore_ascii_case(&self_exe)).unwrap_or(false)
+            }));
+            if let Some(f) = found {
+                url = f.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                sha256 = f.get("sha256").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+                size = f.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+            } else if !self_exe.eq_ignore_ascii_case("SiaSetup.exe") {
+                return Err(format!("{id}: в Store нет прямого exe запущенного установщика {self_exe}"));
+            }
+        }
         if version.is_empty() || !url.starts_with("https://siaplc.ru/") || sha256.len() != 64 || size == 0 {
             return Err(format!("{id}: неполные или недостоверные данные релиза в programs.json"));
         }
@@ -95,7 +110,8 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
         let mut jobs = Vec::new();
         for id in wanted.iter().cloned() {
             let job_id = id.clone();
-            jobs.push((id, scope.spawn(move || check_github_release(&job_id))));
+            let preferred_self = if job_id == "SiaSetup" { Some(self_exe.clone()) } else { None };
+            jobs.push((id, scope.spawn(move || check_github_release(&job_id, preferred_self.as_deref()))));
         }
         let mut map = BTreeMap::new();
         for (id, handle) in jobs {
@@ -164,7 +180,7 @@ fn checksum_entries(sums: &str) -> Vec<(String, String)> {
     out
 }
 
-fn parse_github_api_release(id: &str, repo: &str, bytes: &[u8]) -> Result<GitHubOffer, String> {
+fn parse_github_api_release(id: &str, repo: &str, bytes: &[u8], preferred_self: Option<&str>) -> Result<GitHubOffer, String> {
     let root: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("ответ GitHub Releases не разобран: {e}"))?;
     if root.get("draft").and_then(|x| x.as_bool()).unwrap_or(false) || root.get("prerelease").and_then(|x| x.as_bool()).unwrap_or(false) {
         return Err("GitHub вернул черновик или prerelease вместо стабильного релиза".to_string());
@@ -177,11 +193,12 @@ fn parse_github_api_release(id: &str, repo: &str, bytes: &[u8]) -> Result<GitHub
     let page_url = root.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let assets = root.get("assets").and_then(|x| x.as_array()).ok_or("у релиза GitHub нет assets")?;
     let want_exe = id == "SiaSetup";
+    let expected_self = preferred_self.filter(|s| !s.is_empty()).unwrap_or("SiaSetup.exe");
     let zip = assets.iter().find(|a| a.get("name").and_then(|x| x.as_str()).map(|n| {
         let low = n.to_ascii_lowercase();
-        if want_exe { low == "siasetup.exe" } else { low.ends_with(".zip") }
+        if want_exe { low == expected_self.to_ascii_lowercase() } else { low.ends_with(".zip") }
     }).unwrap_or(false))
-        .ok_or(if want_exe { "в последнем релизе GitHub нет SiaSetup.exe" } else { "в последнем релизе GitHub нет ZIP-архива" })?;
+        .ok_or_else(|| if want_exe { format!("в последнем релизе GitHub нет {expected_self}") } else { "в последнем релизе GitHub нет ZIP-архива".to_string() })?;
     let file_name = zip.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let url = zip.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let size = zip.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -203,22 +220,23 @@ fn parse_github_api_release(id: &str, repo: &str, bytes: &[u8]) -> Result<GitHub
 /// SHA256SUMS.txt стабильной ссылки последнего релиза. Для SiaSetup берём
 /// SiaSetup.exe и версию из комментария, для остальных — ZIP и версию из имени.
 /// API-токен и учётные данные не нужны.
-fn resolve_github_without_api(id: &str, repo: &str) -> Result<GitHubOffer, String> {
+fn resolve_github_without_api(id: &str, repo: &str, preferred_self: Option<&str>) -> Result<GitHubOffer, String> {
     let sums_url = format!("https://github.com/{repo}/releases/latest/download/SHA256SUMS.txt");
     crate::download_log_line(&format!("GITHUB: {id} — GET {sums_url} (резерв без API)"));
     let sums_bytes = winhttp::get_bytes(&sums_url, 2 * 1024 * 1024).map_err(|e| format!("GET SHA256SUMS.txt без API: {e}"))?;
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let prefix = format!("{id}-");
     let is_self = id == "SiaSetup";
+    let expected_self = preferred_self.filter(|s| !s.is_empty()).unwrap_or("SiaSetup.exe");
     let (sha256, file_name) = checksum_entries(&sums_text).into_iter()
-        .find(|(_, name)| if is_self { name.eq_ignore_ascii_case("SiaSetup.exe") } else { name.to_ascii_lowercase().ends_with(".zip") && name.starts_with(&prefix) })
-        .ok_or_else(|| format!("в SHA256SUMS.txt последнего релиза GitHub нет {}", if is_self { "SiaSetup.exe" } else { "ZIP" }))?;
+        .find(|(_, name)| if is_self { name.eq_ignore_ascii_case(expected_self) } else { name.to_ascii_lowercase().ends_with(".zip") && name.starts_with(&prefix) })
+        .ok_or_else(|| format!("в SHA256SUMS.txt последнего релиза GitHub нет {}", if is_self { expected_self } else { "ZIP" }))?;
     if is_self {
         let version = sums_text.lines().find_map(|l| l.strip_prefix("# SiaSetup version ").map(str::trim))
             .filter(|v| !v.is_empty() && v.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
             .ok_or("в SHA256SUMS.txt GitHub нет строки # SiaSetup version X.Y.Z")?.to_string();
         let tag = format!("v{version}");
-        let url = format!("https://github.com/{repo}/releases/latest/download/SiaSetup.exe");
+        let url = format!("https://github.com/{repo}/releases/latest/download/{file_name}");
         return Ok(GitHubOffer { repo: repo.to_string(), tag, version, file_name, url, sha256, size: 0, page_url: format!("https://github.com/{repo}/releases/latest") });
     }
     let rest = file_name.strip_prefix(&prefix).ok_or("имя ZIP не начинается с ID программы")?;
@@ -232,15 +250,15 @@ fn resolve_github_without_api(id: &str, repo: &str) -> Result<GitHubOffer, Strin
                      page_url: format!("https://github.com/{repo}/releases/latest") })
 }
 
-fn resolve_github_offer(id: &str, repo: &str) -> Result<GitHubOffer, String> {
+fn resolve_github_offer(id: &str, repo: &str, preferred_self: Option<&str>) -> Result<GitHubOffer, String> {
     let api = format!("https://api.github.com/repos/{repo}/releases/latest");
     crate::download_log_line(&format!("GITHUB: {id} — GET {api}"));
     match winhttp::get_bytes(&api, 2 * 1024 * 1024) {
-        Ok(bytes) => parse_github_api_release(id, repo, &bytes),
+        Ok(bytes) => parse_github_api_release(id, repo, &bytes, preferred_self),
         Err(api_error) => {
             crate::log_line(&format!("GITHUB: {id} — API недоступен ({api_error}); проверяю GitHub без API по SHA256SUMS.txt последнего релиза"));
             crate::download_log_line(&format!("GITHUB: {id} — API не сработал: {api_error}; перехожу на releases/latest/download/SHA256SUMS.txt"));
-            match resolve_github_without_api(id, repo) {
+            match resolve_github_without_api(id, repo, preferred_self) {
                 Ok(o) => {
                     let size_text = if o.size > 0 { format!("{} байт", o.size) } else { "размер уточняется по Store".to_string() };
                     crate::download_log_line(&format!("GITHUB: {id} — GitHub без API подтвердил версию {}: файл \"{}\", {}, SHA-256 {}; URL {}", o.version, o.file_name, size_text, o.sha256, o.url));
@@ -252,14 +270,15 @@ fn resolve_github_offer(id: &str, repo: &str) -> Result<GitHubOffer, String> {
     }
 }
 
-fn check_github_release(id: &str) -> GitHubLookup {
+fn check_github_release(id: &str, preferred_self: Option<&str>) -> GitHubLookup {
     let repo = format!("SiaGlobe-dev/{id}");
     crate::log_line(&format!("GITHUB: {id} — проверяю последний релиз {repo}"));
-    match resolve_github_offer(id, &repo) {
+    match resolve_github_offer(id, &repo, preferred_self) {
         Ok(o) => {
             let size_text = if o.size > 0 { format!("{} байт", o.size) } else { "размер уточняется отдельно".to_string() };
             crate::download_log_line(&format!("GITHUB: {id} — релиз {} (версия {}), файл \"{}\", {}, SHA-256 {}; URL {}; страница {}", o.tag, o.version, o.file_name, size_text, o.sha256, o.url, o.page_url));
-            crate::log_line(&format!("GITHUB: {id} — версия {} (тег {}), {} и SHA-256 проверены", o.version, o.tag, if id == "SiaSetup" { "SiaSetup.exe" } else { "ZIP" }));
+            let checked_name = if id == "SiaSetup" { preferred_self.filter(|s| !s.is_empty()).unwrap_or("SiaSetup.exe") } else { "ZIP" };
+            crate::log_line(&format!("GITHUB: {id} — версия {} (тег {}), {} и SHA-256 проверены", o.version, o.tag, checked_name));
             GitHubLookup::Offer(o)
         }
         Err(e) => {
@@ -595,13 +614,12 @@ struct InstallReport {
     relaunch: Option<RelaunchPlan>,
 }
 
-fn launch_resumed(plan: &RelaunchPlan) -> Result<u32, String> {
+fn launch_resumed(plan: &RelaunchPlan, bundle: &str) -> Result<u32, String> {
     use std::process::{Command, Stdio};
     let lang = match plan.lang { crate::lang::Lang::Ru => "ru", crate::lang::Lang::En => "en", crate::lang::Lang::Zh => "zh" };
     let mut command = Command::new(&plan.exe);
     if let Some(parent) = plan.exe.parent() { command.current_dir(parent); }
-    let bundle = lock().bundle_profile.clone();
-    command.arg("--resume-after-self-update").arg(&plan.base).arg(plan.remaining.join(",")).arg("--lang").arg(lang).arg("--bundle").arg(&bundle);
+    command.arg("--resume-after-self-update").arg(&plan.base).arg(plan.remaining.join(",")).arg("--lang").arg(lang).arg("--bundle").arg(bundle);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
@@ -629,6 +647,7 @@ fn prepare_program_archive(
 ) -> Result<String, String> {
     let _ = fs::remove_file(zip_path);
     let _ = fs::remove_dir_all(stage);
+    let self_name = if card.id == "SiaSetup" { card.target_rel() } else { String::new() };
     let prepared = (|| -> Result<String, String> {
         signal_progress(hwnd, |p| {
             p.step = step_no; p.total = total; p.item = card.id.clone(); p.op = Op::DownloadingProgram;
@@ -655,8 +674,8 @@ fn prepare_program_archive(
         crate::download_log_line(&format!("СКАЧИВАНИЕ ПРОГРАММЫ: {} получено {} байт из {}, SHA-256 {}", card.id, fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0), source.label(), hash));
         if !hash.eq_ignore_ascii_case(&live.sha256) {
             if card.id == "SiaSetup" {
-                crate::download_log_line(&format!("ПРОВЕРКА SHA-256: ОШИБКА для {} из {}, скачанный SiaSetup.exe удаляется", card.id, source.label()));
-                return Err("SHA-256 SiaSetup.exe не совпал с проверенным эталоном источника — установка отменена".to_string());
+                crate::download_log_line(&format!("ПРОВЕРКА SHA-256: ОШИБКА для {} из {}, скачанный {self_name} удаляется", card.id, source.label()));
+                return Err(format!("SHA-256 {self_name} не совпал с проверенным эталоном источника — установка отменена"));
             }
             crate::download_log_line(&format!("ПРОВЕРКА SHA-256: ОШИБКА для {} из {}, временный ZIP удаляется", card.id, source.label()));
             return Err("SHA-256 архива не совпал с проверенным эталоном источника — распаковка отменена".to_string());
@@ -666,14 +685,14 @@ fn prepare_program_archive(
             // Автономный самообновляемый exe: принимаем напрямую, без ZIP и распаковки.
             let _ = fs::remove_dir_all(stage);
             fs::create_dir_all(stage).map_err(|e| format!("stage SiaSetup: {e}"))?;
-            let staged_exe = stage.join("SiaSetup.exe");
+            let staged_exe = stage.join(&self_name);
             if fs::rename(zip_path, &staged_exe).is_err() {
-                fs::copy(zip_path, &staged_exe).map_err(|e| format!("SiaSetup.exe: {e}"))?;
+                fs::copy(zip_path, &staged_exe).map_err(|e| format!("{self_name}: {e}"))?;
                 let _ = fs::remove_file(zip_path);
             }
-            let v = file_version(&staged_exe).filter(|v| just_installed_label(v)).ok_or("в скачанном SiaSetup.exe нет VERSIONINFO")?;
-            if !version_eq(&v, &live.version) { return Err(format!("версия SiaSetup.exe {v} не совпадает с эталоном {}", live.version)); }
-            crate::download_log_line(&format!("ВЕРСИЯ В EXE: SiaSetup — {v} совпадает с эталоном {}", live.version));
+            let v = file_version(&staged_exe).filter(|v| just_installed_label(v)).ok_or_else(|| format!("в скачанном {self_name} нет VERSIONINFO"))?;
+            if !version_eq(&v, &live.version) { return Err(format!("версия {self_name} {v} не совпадает с эталоном {}", live.version)); }
+            crate::download_log_line(&format!("ВЕРСИЯ В EXE: {self_name} — {v} совпадает с эталоном {}", live.version));
             return Ok(v);
         }
         signal_progress(hwnd, |p| { p.op = Op::Verifying; p.percent = None; p.fraction = 0.75; });
@@ -737,13 +756,16 @@ pub fn start_install(hwnd: isize, selected: Vec<ProgramCard>, base: String) {
             match result {
                 Ok(report) => {
                     let InstallReport { installed, skipped, relaunch } = report;
+                    // Поток уже держит мьютекс состояния: профиль берём из него,
+                    // а launch_resumed не должен повторно вызывать lock() (дедлок).
+                    let bundle = s.bundle_profile.clone();
                     let mut launched_pid = None;
                     let mut launch_error = None;
                     if let Some(plan) = relaunch {
                         let continuation = if plan.remaining.is_empty() { "других выбранных программ нет — новая версия откроет окно".to_string() }
                             else { format!("после перезапуска продолжить: {}", plan.remaining.join(", ")) };
                         crate::log_line(&format!("ПЕРЕЗАПУСК: SiaSetup установлен; запускаю новую версию \"{}\"; {}", plan.exe.display(), continuation));
-                        match launch_resumed(&plan) {
+                        match launch_resumed(&plan, &bundle) {
                             Ok(pid) => launched_pid = Some(pid),
                             Err(e) => launch_error = Some(e),
                         }
@@ -952,7 +974,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                 let is_self = card.id == "SiaSetup";
                 let target = base.join(card.target_rel());
                 // SiaSetup скачивается сразу как exe: ни ZIP-файла, ни распаковки.
-                let zip_path = if is_self { tmp.join("SiaSetup.exe") } else { tmp.join(format!("{}.zip", card.id)) };
+                let zip_path = if is_self { tmp.join(card.target_rel()) } else { tmp.join(format!("{}.zip", card.id)) };
                 let stage = tmp.join(format!("stage-{}", card.id));
                 crate::log_line(&format!("ШАГ {step_no}/{total}: ПРОГРАММА {} {}", card.id, live.version));
                 // GitHub — основной канал. Sia Store пробуется только после его
@@ -989,7 +1011,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                 }
                 crate::log_line(&format!("{} ПОДТВЕРЖДЁН: {} — {staged_ver}, источник {}, VERSIONINFO и SHA-256 совпали", if is_self { "EXE" } else { "АРХИВ" }, card.id, source.label()));
                 signal_progress(hwnd, |p| { p.op = Op::Copying; p.percent = None; p.fraction = 0.96; });
-                let staged_exe = stage.join(format!("{}.exe", card.id));
+                let staged_exe = if is_self { stage.join(card.target_rel()) } else { stage.join(format!("{}.exe", card.id)) };
                 if is_self {
                     let replaced = match install_self_binary(&staged_exe, &target, &live) {
                         Ok(v) => v,

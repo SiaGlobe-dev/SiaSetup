@@ -150,11 +150,15 @@ fn main() {
         Err(e) => { fatal(&format!("SiaSetup: повреждён вшитый манифест: {e}")); std::process::exit(2); }
     };
     let stem = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
+    let self_exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "SiaSetup.exe".to_string());
     let mut profile = match stem.as_str() { "siasetup" => "base", "siasetup-siaplc" => "plc", "siasetup-utils-siaglobe" => "sys", "siasetup-utils-user" => "user", _ => "base" }.to_string();
     if let Some(pos) = args.iter().position(|a| a == "--bundle") { if let Some(v) = args.get(pos + 1) { if ["base", "plc", "sys", "user"].contains(&v.as_str()) { profile = v.clone(); } } }
     // Диагностика вшитого манифеста всегда показывает полный универсальный набор;
     // интерфейс и установка работают только с выбранным профилем комплекта.
     if !args.iter().any(|a| a == "--bundle-info") { manifest.select_bundle(&profile); }
+    // Первая строка — не абстрактный SiaSetup, а реально запущенный установщик:
+    // SiaSetup.exe либо именной SiaSetup-SiaPLC.exe / SiaSetup-Utils-*.exe.
+    manifest.set_self_executable(&self_exe);
     // Штатное завершение прошлого самообновления: новый exe уже работает,
     // прежняя копия рядом больше не нужна.
     worker::cleanup_old_self();

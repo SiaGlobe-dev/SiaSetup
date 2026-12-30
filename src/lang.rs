@@ -218,8 +218,8 @@ pub fn dependency_name(_lang: Lang, dep: &crate::model::Dependency) -> String {
 
 pub fn dependency_stack(_lang: Lang, dep: &crate::model::Dependency) -> &'static str {
     match dep.kind.as_str() {
-        "dotnet-desktop" => ".NET Desktop Runtime · x64",
-        "webview2" => "WebView2 Runtime · x64",
+        "dotnet-desktop" => ".NET Desktop · x64",
+        "webview2" => "WebView2 · x64",
         _ => "Системный компонент",
     }
 }

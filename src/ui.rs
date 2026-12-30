@@ -288,7 +288,7 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         let row_metrics = ImageList_Create(1, px(58), ILC_COLOR32, 1, 1);
         SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, row_metrics as LPARAM);
     }
-    let cols = [(tr.col_program, px(190)), (tr.col_purpose, px(585)), (tr.col_stack, px(230)), (tr.col_version, px(104)), (tr.col_github, px(140)), (tr.col_installed, px(110)), (tr.col_maturity, px(85))];
+    let cols = [(tr.col_program, px(400)), (tr.col_purpose, px(440)), (tr.col_stack, px(165)), (tr.col_version, px(104)), (tr.col_github, px(140)), (tr.col_installed, px(110)), (tr.col_maturity, px(85))];
     for (i, (name, cx)) in cols.iter().enumerate() {
         let mut wtx = wide(name);
         let mut col = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT, fmt: LVCFMT_LEFT, cx: *cx, pszText: wtx.as_mut_ptr(), cchTextMax: 0, iSubItem: i as i32, ..Default::default() };
@@ -299,7 +299,7 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         if !header.is_null() { SendMessageW(header, WM_SETFONT, g.tiny as usize, 1); }
     }
     for (row, p) in programs.iter().enumerate() {
-        let mut first = wide(&p.id);
+        let mut first = wide(&p.display_name());
         let mut item = LVITEMW { mask: LVIF_TEXT, iItem: row as i32, iSubItem: 0, pszText: first.as_mut_ptr(), cchTextMax: 0, ..Default::default() };
         unsafe { SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut LVITEMW as LPARAM); }
         set_subitem(list, row as i32, 1, &lang::summary(lang_now, &p.id, &p.summary));
@@ -474,7 +474,7 @@ fn layout(hwnd: HWND) -> Result<(), String> {
     // На развёрнутом окне (и на широком мониторе) таблица занимает всю ширину:
     // дополнительное место отдаём колонке «Для чего», где переносятся описания.
     let extra = (w - px(1502)).max(0);
-    let widths = [px(190), px(585) + extra, px(230), px(104), px(140), px(110), px(85)];
+    let widths = [px(400), px(440) + extra, px(165), px(104), px(140), px(110), px(85)];
     for (i, width) in widths.iter().enumerate() {
         unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, i, *width as LPARAM); }
     }
@@ -886,7 +886,7 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
             let ver = effective_version(&s, &p.id).unwrap_or_else(|| p.snapshot.version.clone());
             let gh = s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone()).unwrap_or_else(|| "—".to_string());
             let installed = s.installed.get(row as usize).cloned().flatten().map(|v| worker::short_version(&v)).unwrap_or_else(|| "—".to_string());
-            (p.id.clone(), display_summary(&s, p), p.stack.clone(), ver, gh, installed, p.maturity.clone(), s.checked.get(row as usize).copied().unwrap_or(false))
+            (p.display_name(), display_summary(&s, p), p.stack.replace(" · WebView2", "\nWebView2").replace(" · WebView", "\nWebView"), ver, gh, installed, p.maturity.clone(), s.checked.get(row as usize).copied().unwrap_or(false))
         };
         let hdc = (*cd).nmcd.hdc;
         let g = gdi();
@@ -909,7 +909,7 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
             let (text, left, wrap) = match col {
                 0 => (p_name.as_str(), x + px(8) + g.check_size + px(8), false),
                 1 => (p_summary.as_str(), x + px(8), true),
-                2 => (p_stack.as_str(), x + px(8), false),
+                2 => (p_stack.as_str(), x + px(8), true),
                 3 => (p_version.as_str(), x + px(8), false),
                 4 => (p_github.as_str(), x + px(8), false),
                 5 => (p_installed.as_str(), x + px(8), false),

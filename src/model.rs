@@ -27,6 +27,10 @@ pub struct ProgramCard {
     pub maturity: String,
     pub deps: Vec<String>,
     pub recommended: bool,
+    /// Фактическое имя запущенного установщика (SiaSetup.exe или именной SiaSetup-*.exe).
+    /// Назначается в main из имени текущего файла, а не берётся из универсального манифеста.
+    #[serde(default)]
+    pub self_exe: Option<String>,
     /// Путь относительно выбранной папки установки. У SiaSetup это корневой
     /// SiaSetup.exe, у остальных программ — подпапка с их ID.
     #[serde(default)]
@@ -36,9 +40,20 @@ pub struct ProgramCard {
 
 impl ProgramCard {
     pub fn target_rel(&self) -> String {
+        if self.id == "SiaSetup" {
+            return self.self_exe.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "SiaSetup.exe".to_string());
+        }
         self.target_rel.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
-            if self.id == "SiaSetup" { "SiaSetup.exe".to_string() } else { self.id.clone() }
+            self.id.clone()
         })
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.id == "SiaSetup" {
+            self.target_rel()
+        } else {
+            self.id.clone()
+        }
     }
 }
 
@@ -75,8 +90,9 @@ pub struct LiveRelease {
     pub size: u64,
 }
 
-/// Проверенный последний стабильный релиз GitHub: ZIP и его SHA-256 из
-/// SHA256SUMS.txt этого же релиза. GitHub — основной канал, Store — резерв.
+/// Проверенный последний стабильный релиз GitHub: выбранный файл поставки
+/// (именной exe установщика или ZIP программы) и его SHA-256 из SHA256SUMS.txt
+/// этого же релиза. GitHub — основной канал, Store — резерв.
 #[derive(Clone, Debug)]
 pub struct GitHubOffer {
     pub repo: String,
@@ -111,6 +127,17 @@ impl GitHubOffer {
 }
 
 impl Manifest {
+    /// Именной установщик показывает и устанавливает сам себя: его имя — имя
+    /// запущенного файла, а не универсальная строка SiaSetup из манифеста.
+    pub fn set_self_executable(&mut self, file_name: &str) {
+        if let Some(p) = self.programs.iter_mut().find(|p| p.id == "SiaSetup") {
+            let leaf = file_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+            if !leaf.is_empty() && !leaf.contains(['/', '\\', ':', '\0']) {
+                p.self_exe = Some(leaf.to_string());
+            }
+        }
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let m: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("вшитый манифест не разобран: {e}"))?;
         if m.schema != "sia.setup.manifest/1" { return Err(format!("неизвестная схема вшитого манифеста: {}", m.schema)); }
