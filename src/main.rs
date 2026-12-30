@@ -16,6 +16,11 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 const MANIFEST_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sia.setup.manifest.json"));
 static SHARED: OnceLock<Mutex<AppState>> = OnceLock::new();
 static LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static DOWNLOAD_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// Календарный день (локальное время), которому принадлежит текущий файл
+/// SiaSetup-download.log в этом процессе. При смене дня файл начинается заново.
+static DOWNLOAD_LOG_DAY: OnceLock<Mutex<String>> = OnceLock::new();
 
 pub fn shared() -> &'static Mutex<AppState> { SHARED.get().expect("state initialized before UI") }
 
@@ -39,10 +44,40 @@ pub fn log_dir() -> std::path::PathBuf {
     log_path().parent().map(|x| x.to_path_buf()).unwrap_or_else(|| std::env::temp_dir())
 }
 
-pub fn log_line(s: &str) {
+fn local_day_key() -> String {
+    unsafe {
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+    }
+}
+
+/// Первая строка журнала — его самая старая запись. Если она уже не за сегодня,
+/// вчерашний технический журнал не дописываем, а начинаем новый файл.
+fn log_starts_today(path: &std::path::Path, today: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false; };
+    let mut buf = [0u8; 11];
+    f.read_exact(&mut buf).is_ok() && buf[0] == b'[' && &buf[1..11] == today.as_bytes()
+}
+
+fn write_log(path: &std::path::Path, s: &str, rotate_daily: bool) {
     use std::io::Write;
-    let path = log_path();
+    let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if rotate_daily {
+        let today = local_day_key();
+        let state = DOWNLOAD_LOG_DAY.get_or_init(|| Mutex::new(String::new()));
+        let mut active_day = state.lock().unwrap_or_else(|e| e.into_inner());
+        if *active_day != today {
+            // Тот же день после перезапуска — дописываем. Новый день (или старый
+            // накопленный файл) — очищаем. Внутри процесса смена дня также ловится.
+            if !log_starts_today(path, &today) {
+                let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path);
+            }
+            *active_day = today;
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let stamp = local_stamp();
         for line in s.replace('\r', "").split('\n') {
@@ -51,6 +86,19 @@ pub fn log_line(s: &str) {
         let _ = f.flush();
     }
 }
+
+/// Главный журнал: только работа самой программы.
+pub fn log_line(s: &str) { write_log(log_path(), s, false); }
+
+/// Отдельный журнал загрузчика: транспорт, GitHub/Store-запросы, ссылки,
+/// байты, прогресс, SHA-256, распаковка и скопированные артефакты.
+pub fn download_log_path() -> &'static std::path::Path {
+    DOWNLOAD_LOG_PATH.get_or_init(|| log_dir().join("SiaSetup-download.log"))
+}
+
+/// Технический журнал загрузок существует только за текущий локальный день:
+/// при первом запуске нового дня файл начинается с чистого листа.
+pub fn download_log_line(s: &str) { write_log(download_log_path(), s, true); }
 
 fn local_stamp() -> String {
     unsafe {
@@ -93,6 +141,9 @@ fn main() {
         Ok(m) => m,
         Err(e) => { fatal(&format!("SiaSetup: повреждён вшитый манифест: {e}")); std::process::exit(2); }
     };
+    // Штатное завершение прошлого самообновления: новый exe уже работает,
+    // прежняя копия рядом больше не нужна.
+    worker::cleanup_old_self();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--bundle-info") {
         bundle_info(&manifest);
@@ -117,11 +168,24 @@ fn main() {
         log_line(&format!("Манифест: schema={} bundle={} программ={} зависимостей={}", s.manifest.schema, s.manifest.bundle_id, s.manifest.programs.len(), s.manifest.dependencies.len()));
         log_line(&format!("Каталог Store: {} · папка установки по умолчанию: {}", s.manifest.store.catalog_url, s.default_dir));
     }
+    download_log_line(&format!("=== SiaSetup {} · журнал загрузок · PID {} ===", env!("CARGO_PKG_VERSION"), std::process::id()));
+    download_log_line(&format!("Основной журнал работы программы: {}", log_path().display()));
     if let Some(pos) = args.iter().position(|a| a == "--lang") {
         let l = match args.get(pos + 1).map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("en") => lang::Lang::En, Some("zh") => lang::Lang::Zh, _ => lang::Lang::Ru,
         };
         shared().lock().unwrap_or_else(|e| e.into_inner()).lang = l;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--test-dpi") {
+        if let Some(dpi) = args.get(pos + 1).and_then(|x| x.parse::<u32>().ok()) { ui::set_test_dpi(dpi); }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--resume-after-self-update") {
+        if let (Some(base), Some(ids)) = (args.get(pos + 1), args.get(pos + 2)) {
+            let remaining: Vec<String> = ids.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+            log_line(&format!("АВТОПРОДОЛЖЕНИЕ: получено от нового SiaSetup после самообновления; папка \"{}\"; программы: {}",
+                base, if remaining.is_empty() { "других нет".to_string() } else { remaining.join(", ") }));
+            ui::set_resume_after_self_update(base.clone(), remaining);
+        }
     }
     if let Some(pos) = args.iter().position(|a| a == "--capture") {
         if let Some(path) = args.get(pos + 1) { ui::schedule_capture(path.clone(), 4500); }
@@ -136,10 +200,17 @@ fn main() {
     }
     if args.iter().any(|a| a == "--catalog-check") {
         match worker::fetch_live() {
-            Ok(map) => {
-                let items: Vec<String> = map.iter().map(|(id, r)| format!("\"{id}\":\"{}\"", r.version)).collect();
+            Ok(cat) => {
+                let programs: serde_json::Map<String, serde_json::Value> = cat.store.iter().map(|(id, r)| (id.clone(), serde_json::json!(r.version))).collect();
+                let github: serde_json::Map<String, serde_json::Value> = cat.github.iter().map(|(id, g)| {
+                    let value = match g.offer() {
+                        Some(o) => serde_json::json!({"ok":true,"version":o.version,"tag":o.tag,"file":o.file_name,"sha256":o.sha256,"size":o.size,"url":o.url}),
+                        None => serde_json::json!({"ok":false,"error":g.problem().unwrap_or("нет предложения GitHub")}),
+                    };
+                    (id.clone(), value)
+                }).collect();
                 log_line("CLI --catalog-check: каталог прочитан");
-                println!("{{\"ok\":true,\"programs\":{{{}}}}}", items.join(","));
+                println!("{}", serde_json::json!({"ok":true,"programs":programs,"github":github}));
             }
             Err(e) => { println!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('"', "'").replace('\n', " ")); std::process::exit(3); }
         }
@@ -149,13 +220,13 @@ fn main() {
         let base = args.get(pos + 1).cloned().unwrap_or_default();
         let ids: Vec<String> = args.iter().skip(pos + 2).flat_map(|a| a.split(',')).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
         if base.is_empty() || ids.is_empty() { eprintln!("usage: SiaSetup --test-install <base> <id>[,<id>...]"); std::process::exit(2); }
-        let live = match worker::fetch_live() {
+        let catalog = match worker::fetch_live() {
             Ok(v) => v,
             Err(e) => { println!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('"', "'").replace('\n', " ")); std::process::exit(3); }
         };
         let (schema, selected) = {
             let mut s = shared().lock().unwrap_or_else(|e| e.into_inner());
-            s.live = live; s.catalog_loading = false;
+            s.live = catalog.store; s.github = catalog.github; s.catalog_loading = false;
             let progs = s.manifest.programs.iter().filter(|p| ids.iter().any(|x| x.eq_ignore_ascii_case(&p.id))).cloned().collect::<Vec<_>>();
             (s.manifest.schema.clone(), progs)
         };

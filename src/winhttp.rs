@@ -50,6 +50,35 @@ fn offline_variant(url: &str) -> Option<String> {
     None
 }
 
+/// Последний сетевой резерв: тот же официальный URL, но
+/// напрямую по IPv4. Сервер при Host=IP отдаёт файл без редиректа на HTTPS.
+/// Это только HTTP после TLS-сбоя; SHA-256 архива всё равно обязателен.
+fn official_http_ip_variants(url: &str) -> Vec<String> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    let Some(rest) = url.strip_prefix("https://") else { return Vec::new(); };
+    let (authority, path0) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let host = match authority.rsplit_once(':') {
+        Some((h, p)) if p == "443" => h,
+        Some(_) => return Vec::new(),
+        None => authority,
+    };
+    if !host.eq_ignore_ascii_case("siaplc.ru") && !host.eq_ignore_ascii_case("store.siaplc.ru") { return Vec::new(); }
+    let path = if path0.is_empty() { "/" } else { path0 };
+    let mut out = Vec::new();
+    if let Ok(addrs) = (host, 80u16).to_socket_addrs() {
+        for addr in addrs {
+            if let SocketAddr::V4(v4) = addr {
+                let candidate = format!("http://{}{}", v4.ip(), path);
+                if !out.contains(&candidate) { out.push(candidate); }
+            }
+        }
+    }
+    out
+}
+
 fn looks_like_tls_failure(message: &str) -> bool {
     ["12037", "12038", "12044", "12045", "12057", "12175", "12179"].iter().any(|c| message.contains(&format!(" {c} ")))
 }
@@ -72,7 +101,10 @@ impl Drop for Response {
 fn open(url: &str, allow_official_http_fallback: bool) -> Result<Response, String> {
     let secure = url.starts_with("https://");
     if !secure {
-        if !allow_official_http_fallback || offline_variant(&format!("https://{}", &url[7..])).as_deref() != Some(url) {
+        if !url.starts_with("http://") { return Err("некорректная схема адреса".to_string()); }
+        let official_name = offline_variant(&format!("https://{}", &url[7..])).as_deref() == Some(url);
+        let official_ip = url[7..].split('/').next().and_then(|a| a.parse::<std::net::Ipv4Addr>().ok()).is_some();
+        if !allow_official_http_fallback || !(official_name || official_ip) {
             return Err(format!("запрещён небезопасный адрес (HTTP разрешён только как резерв официального siaplc.ru): {url}"));
         }
     }
@@ -91,11 +123,13 @@ fn open(url: &str, allow_official_http_fallback: bool) -> Result<Response, Strin
         let agent = wide("SiaSetup/0.1.0 (Windows; WinHTTP)");
         let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
         if session.is_null() { return Err(last_err("WinHttpOpen")); }
-        WinHttpSetTimeouts(session, 15000, 15000, 30000, 60000);
+        // Короткие ожидания: остановленный/зависший сервер не должен держать
+        // установщик минуту; активная медленная загрузка продлевает receive-таймаут.
+        WinHttpSetTimeouts(session, 10000, 10000, 15000, 15000);
         let mut protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         if WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32) == 0 {
             let c1 = windows_sys::Win32::Foundation::GetLastError();
-            crate::log_line(&format!("WinHTTP: TLS 1.2|1.3 не принят системой ({c1} — {}); пробую TLS 1.2", describe_code(c1)));
+            crate::download_log_line(&format!("WinHTTP: TLS 1.2|1.3 не принят системой ({c1} — {}); пробую TLS 1.2", describe_code(c1)));
             protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
             if WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32) == 0 {
                 let c2 = windows_sys::Win32::Foundation::GetLastError();
@@ -103,7 +137,11 @@ fn open(url: &str, allow_official_http_fallback: bool) -> Result<Response, Strin
                 return Err(error_text("WinHttpSetOption(WINHTTP_OPTION_SECURE_PROTOCOLS) TLS 1.2", c2));
             }
         }
-        if secure { crate::log_line(&format!("WinHTTP: {}://{}{} · TLS 1.2|1.3 · системный корневой магазин · SNI={host}", if secure {"https"} else {"http"}, authority, path0)); }
+        if secure {
+            crate::download_log_line(&format!("WinHTTP: https://{authority}{path0} · TLS 1.2|1.3 · системный корневой магазин · SNI={host}"));
+        } else {
+            crate::download_log_line(&format!("WinHTTP: HTTP-резерв http://{authority}{path0} · без TLS · Host={host} · SHA-256 обязателен"));
+        }
         let hostw = wide(host);
         let connection = WinHttpConnect(session, hostw.as_ptr(), port, 0);
         if connection.is_null() { WinHttpCloseHandle(session); return Err(last_err("WinHttpConnect")); }
@@ -156,8 +194,24 @@ fn open_with_fallback(url: &str) -> Result<Response, String> {
         Err(primary) => {
             if looks_like_tls_failure(&primary) {
                 if let Some(http) = offline_variant(url) {
-                    crate::log_line(&format!("WinHTTP: основной HTTPS не установлен ({primary}); пробую официальный резерв {http}"));
-                    return open(&http, true).map_err(|e| format!("{primary}; резерв {http}: {e}"));
+                    crate::download_log_line(&format!("WinHTTP: основной HTTPS не установлен ({primary}); пробую официальный резерв {http}"));
+                    match open(&http, true) {
+                        Ok(r) => return Ok(r),
+                        Err(name_error) => {
+                            let mut all_errors = format!("{primary}; резерв {http}: {name_error}");
+                            // HTTP по имени может ответить 301 на HTTPS, и автоматический
+                            // редирект снова упирается в тот же TLS-сбой. Официальный IPv4
+                            // с Host=IP отдаёт тот же файл напрямую.
+                            for ip_url in official_http_ip_variants(url) {
+                                crate::download_log_line(&format!("WinHTTP: HTTP-резерв по имени не сработал ({name_error}); пробую официальный IPv4 {ip_url}"));
+                                match open(&ip_url, true) {
+                                    Ok(r) => return Ok(r),
+                                    Err(ip_error) => all_errors.push_str(&format!("; IPv4-резерв {ip_url}: {ip_error}")),
+                                }
+                            }
+                            return Err(all_errors);
+                        }
+                    }
                 }
             }
             Err(primary)
@@ -176,19 +230,33 @@ pub fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Размер ответа по HTTPS из Content-Length (для GitHub-ассета без API).
+/// Тело не читается: WinHTTP получает только заголовки и соединение закрывается.
+pub fn content_length(url: &str) -> Result<u64, String> {
+    let r = open(url, false)?;
+    let mut length: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as u32;
+    let ok = unsafe {
+        WinHttpQueryHeaders(r.request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(),
+                            &mut length as *mut u64 as *mut c_void, &mut len, std::ptr::null_mut())
+    };
+    if ok == 0 { return Err(last_err("WinHttpQueryHeaders(Content-Length)")); }
+    Ok(length)
+}
+
 /// Скачать файл, считая SHA-256 по фактически записанным байтам. Возвращает hex.
-pub fn download_file(url: &str, path: &Path, expected_size: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
+pub fn download_file(url: &str, path: &Path, expected_size: u64, progress: &mut dyn FnMut(u64, u64) -> Result<(), String>) -> Result<String, String> {
     let r = open_with_fallback(url)?;
     let mut file = File::create(path).map_err(|e| format!("не создать временный файл {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut done: u64 = 0;
     let total = expected_size;
-    progress(0, total);
+    progress(0, total)?;
     read_loop(|chunk| {
         file.write_all(chunk).map_err(|e| format!("ошибка записи {}: {e}", path.display()))?;
         hasher.update(chunk);
         done += chunk.len() as u64;
-        progress(done, total);
+        progress(done, total)?;
         Ok(())
     }, &r)?;
     file.flush().map_err(|e| format!("сброс на диск {}: {e}", path.display()))?;

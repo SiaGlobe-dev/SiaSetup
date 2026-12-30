@@ -10,6 +10,12 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::GdiPlus::{
+    GdipCreateBitmapFromStream, GdipCreateFromHDC, GdipDeleteGraphics, GdipDisposeImage,
+    GdipDrawImageRectI, GdipSetInterpolationMode, GdipSetPixelOffsetMode, GdiplusStartup,
+    GdiplusStartupInput, GpBitmap, GpGraphics, GpImage, InterpolationModeHighQualityBicubic,
+    PixelOffsetModeHighQuality,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
@@ -29,16 +35,28 @@ const ID_STATUS: i32 = 108;
 const ID_PROGRESS: i32 = 109;
 const ID_LANG: i32 = 110;
 const ID_BTN_RETRY: i32 = 111;
+const ID_SOURCE_LINK: i32 = 112;
+const ID_BTN_STOP: i32 = 113;
+const ID_LOGO: i32 = 114;
 
 const IDC_EDIT_MSG: u32 = 0x0143;
 const IDC_SET_MSG: u32 = 0x014E;
 const SS_NOPREFIX_V: i32 = 0x80;
 static DPI: AtomicU32 = AtomicU32::new(96);
+static TEST_DPI: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_PATH: OnceLock<String> = OnceLock::new();
 static CAPTURE_DELAY_MS: AtomicU32 = AtomicU32::new(4000);
 static CAPTURE_DONE: AtomicBool = AtomicBool::new(false);
+static TOOLTIPS: OnceLock<isize> = OnceLock::new();
+static TOOLTIP_TEXTS: OnceLock<std::sync::Mutex<Vec<Vec<u16>>>> = OnceLock::new();
 static UI_TEST: OnceLock<(String, Vec<String>)> = OnceLock::new();
 static TEST_STARTED: AtomicBool = AtomicBool::new(false);
+static AUTO_RESUME: OnceLock<(String, Vec<String>)> = OnceLock::new();
+static RESUME_STARTED: AtomicBool = AtomicBool::new(false);
+static UI_READY: AtomicBool = AtomicBool::new(false);
+/// Канонический прозрачный логотип SiaGlobe с сайта siaplc.ru (assets SiaGlobeNew).
+static LOGO_PNG: &[u8] = include_bytes!("../assets/sia-globe-logo.png");
+static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
 const WM_APP_CAPTURE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 4;
 const WM_APP_CAPTURE_DONE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 5;
 
@@ -52,16 +70,29 @@ pub fn schedule_capture(path: String, delay_ms: u32) {
     CAPTURE_DELAY_MS.store(delay_ms.max(100), Ordering::Relaxed);
 }
 
+pub fn set_test_dpi(dpi: u32) { TEST_DPI.store(dpi.clamp(72, 240), Ordering::Relaxed); }
+
 pub fn set_ui_test(base: String, ids: Vec<String>) { let _ = UI_TEST.set((base, ids)); }
+
+pub fn set_resume_after_self_update(base: String, ids: Vec<String>) {
+    let _ = AUTO_RESUME.set((base, ids));
+    crate::shared().lock().unwrap_or_else(|e| e.into_inner()).resumed_after_self_update = true;
+}
 
 struct Gdi {
     title: isize,
     body: isize,
+    small: isize,
+    tiny: isize,
     bold: isize,
     bg: isize,
     white: isize,
     checks: isize,
     check_size: i32,
+    logo: isize,
+    logo_x: i32,
+    logo_y: i32,
+    logo_size: i32,
 }
 static GDI: OnceLock<Gdi> = OnceLock::new();
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
@@ -132,8 +163,75 @@ fn make_state_checks(dpi: u32) -> Result<isize, String> {
     }
 }
 
+/// Растеризовать вшитый прозрачный PNG канонического логотипа средствами
+/// GDI+ в небольшой HBITMAP под текущий DPI. Фирменное правило: логотип
+/// SiaGlobe всегда на белом фоне, поэтому прозрачный эталон кладётся на
+/// белую подложку (не на синий и не на кремовый фон окна).
+/// Возвращает HBITMAP и координаты/размер в физических пикселях.
+fn make_logo_bitmap(dpi: u32) -> Result<(isize, i32, i32, i32), String> {
+    unsafe {
+        if GDIPLUS_TOKEN.get().is_none() {
+            let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+            let mut token = 0usize;
+            let st = GdiplusStartup(&mut token, &input, std::ptr::null_mut());
+            if st != 0 { return Err(format!("GDI+ не запустился: status {st}")); }
+            let _ = GDIPLUS_TOKEN.set(token);
+        }
+        // Исходник 512×512: сам знак занимает bbox (16,66)–(496,446), 480×380.
+        // Видимый знак ~46 logical px по высоте, центр — на середине двух строк
+        // заголовка (y≈50.5), левый край знака — на x=24 logical px, как шапка.
+        let scale = dpi as f32 / 96.0;
+        let side = ((46.0f32 * 512.0 / 380.0) * scale).round() as i32;
+        let x = ((24.0 * scale) - (16.0 * side as f32 / 512.0)).round() as i32;
+        let y = ((50.5 * scale) - (side as f32 / 2.0)).round() as i32;
+        if side < 1 { return Err("недопустимый размер логотипа".to_string()); }
+
+        let screen = GetDC(std::ptr::null_mut());
+        if screen.is_null() { return Err("GetDC для логотипа не удался".to_string()); }
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, side, side);
+        if mem.is_null() || bmp.is_null() {
+            if !mem.is_null() { DeleteDC(mem); } ReleaseDC(std::ptr::null_mut(), screen);
+            return Err("не создать HBITMAP для логотипа".to_string());
+        }
+        let old = SelectObject(mem, bmp as HGDIOBJ);
+        let brush = CreateSolidBrush(rgb(255, 255, 255));
+        let full = RECT { left: 0, top: 0, right: side, bottom: side };
+        FillRect(mem, &full, brush);
+        DeleteObject(brush as HGDIOBJ);
+
+        let stream = SHCreateMemStream(LOGO_PNG.as_ptr(), LOGO_PNG.len() as u32);
+        if stream.is_null() {
+            SelectObject(mem, old); DeleteObject(bmp as HGDIOBJ); DeleteDC(mem); ReleaseDC(std::ptr::null_mut(), screen);
+            return Err("не открыть вшитый PNG логотипа".to_string());
+        }
+        let mut image: *mut GpBitmap = std::ptr::null_mut();
+        let st_image = GdipCreateBitmapFromStream(stream, &mut image);
+        if st_image != 0 || image.is_null() {
+            SelectObject(mem, old); DeleteObject(bmp as HGDIOBJ); DeleteDC(mem); ReleaseDC(std::ptr::null_mut(), screen);
+            return Err(format!("GDI+ не декодировал PNG логотипа: status {st_image}"));
+        }
+        let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+        let mut st = GdipCreateFromHDC(mem, &mut graphics);
+        if st == 0 {
+            let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            let _ = GdipSetPixelOffsetMode(graphics, PixelOffsetModeHighQuality);
+            st = GdipDrawImageRectI(graphics, image as *mut GpImage, 0, 0, side, side);
+            let _ = GdipDeleteGraphics(graphics);
+        }
+        let _ = GdipDisposeImage(image as *mut GpImage);
+        SelectObject(mem, old); DeleteDC(mem); ReleaseDC(std::ptr::null_mut(), screen);
+        if st != 0 {
+            DeleteObject(bmp as HGDIOBJ);
+            return Err(format!("GDI+ не нарисовал логотип: status {st}"));
+        }
+        Ok((bmp as isize, x, y, side))
+    }
+}
+
 fn init_gdi(hwnd: HWND) -> Result<(), String> {
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let requested = TEST_DPI.load(Ordering::Relaxed);
+    let dpi = if requested > 0 { requested } else { unsafe { GetDpiForWindow(hwnd) } };
     let dpi = if dpi == 0 { 96 } else { dpi };
     DPI.store(dpi, Ordering::Relaxed);
     let face = wide("Segoe UI");
@@ -144,7 +242,8 @@ fn init_gdi(hwnd: HWND) -> Result<(), String> {
             if f.is_null() { Err("CreateFontW вернул NULL".to_string()) } else { Ok(f as isize) }
         };
         let checks = make_state_checks(dpi)?;
-        let g = Gdi { title: mk(29, 700)?, body: mk(18, 400)?, bold: mk(19, 700)?, bg: CreateSolidBrush(bg_cream()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks, check_size: ((24.0 * dpi as f32 / 96.0).round() as i32).max(24) };
+        let (logo, logo_x, logo_y, logo_size) = make_logo_bitmap(dpi)?;
+        let g = Gdi { title: mk(29, 700)?, body: mk(18, 400)?, small: mk(15, 400)?, tiny: mk(12, 600)?, bold: mk(19, 700)?, bg: CreateSolidBrush(bg_cream()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks, check_size: ((24.0 * dpi as f32 / 96.0).round() as i32).max(24), logo, logo_x, logo_y, logo_size };
         if g.bg == 0 || g.white == 0 { return Err("не создать кисти GDI".to_string()); }
         let _ = GDI.set(g);
     }
@@ -153,7 +252,7 @@ fn init_gdi(hwnd: HWND) -> Result<(), String> {
 
 fn init_common_controls() {
     unsafe {
-        let c = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES };
+        let c = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
         InitCommonControlsEx(&c);
     }
 }
@@ -167,15 +266,19 @@ fn create_child(parent: HWND, class: &str, text: &str, style: u32, exstyle: u32,
 }
 
 fn build_controls(hwnd: HWND) -> Result<(), String> {
-    let (programs, lang_now, default_dir) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.lang, s.default_dir.clone()) };
+    let (programs, lang_now, default_dir, installed_versions) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.lang, s.default_dir.clone(), s.installed.clone()) };
     let tr = lang::t(lang_now); let g = gdi();
-    let w = px(1280);
+    let w = px(1502);
     unsafe {
-        let _ = SetWindowTextW(hwnd, wide(tr.window_title).as_ptr());
-        InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS });
+        let _ = SetWindowTextW(hwnd, wide(&lang::window_title(lang_now)).as_ptr());
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_WIN95_CLASSES });
     }
-    let _ = create_child(hwnd, "STATIC", "SiaSetup", WS_CHILD | WS_VISIBLE, 0, ID_TITLE, g.title, px(24), px(16), px(700), px(40))?;
-    let _ = create_child(hwnd, "STATIC", tr.subtitle, WS_CHILD | WS_VISIBLE, 0, ID_SUBTITLE, g.body, px(26), px(57), px(900), px(28))?;
+    // Логотип слева от двухстрочного блока. SS_BITMAP (0x0E): HBITMAP уже
+    // растеризован GDI+ под DPI окна; STM_SETIMAGE (0x0172) отдаёт его STATIC.
+    let logo = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | 0x0000_000E, 0, ID_LOGO, g.body, g.logo_x, g.logo_y, g.logo_size, g.logo_size)?;
+    unsafe { SendMessageW(logo, 0x0172, 0, g.logo as LPARAM); }
+    let _ = create_child(hwnd, "STATIC", "SiaSetup", WS_CHILD | WS_VISIBLE, 0, ID_TITLE, g.title, px(96), px(16), px(700), px(40))?;
+    let _ = create_child(hwnd, "STATIC", tr.subtitle, WS_CHILD | WS_VISIBLE, 0, ID_SUBTITLE, g.body, px(98), px(57), px(900), px(28))?;
     let _ = create_child(hwnd, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, ID_LANG, g.body, w - px(196), px(22), px(166), px(300))?;
     let list = create_child(hwnd, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE, ID_LIST, g.body, px(24), px(92), w - px(48), px(410))?;
     unsafe {
@@ -185,11 +288,15 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         let row_metrics = ImageList_Create(1, px(58), ILC_COLOR32, 1, 1);
         SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, row_metrics as LPARAM);
     }
-    let cols = [(tr.col_program, px(198)), (tr.col_purpose, px(440)), (tr.col_stack, px(230)), (tr.col_version, px(100)), (tr.col_maturity, px(254))];
+    let cols = [(tr.col_program, px(190)), (tr.col_purpose, px(585)), (tr.col_stack, px(230)), (tr.col_version, px(104)), (tr.col_github, px(140)), (tr.col_installed, px(110)), (tr.col_maturity, px(85))];
     for (i, (name, cx)) in cols.iter().enumerate() {
         let mut wtx = wide(name);
         let mut col = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT, fmt: LVCFMT_LEFT, cx: *cx, pszText: wtx.as_mut_ptr(), cchTextMax: 0, iSubItem: i as i32, ..Default::default() };
         unsafe { SendMessageW(list, LVM_INSERTCOLUMNW, i, &mut col as *mut _ as LPARAM); }
+    }
+    unsafe {
+        let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        if !header.is_null() { SendMessageW(header, WM_SETFONT, g.tiny as usize, 1); }
     }
     for (row, p) in programs.iter().enumerate() {
         let mut first = wide(&p.id);
@@ -198,9 +305,22 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         set_subitem(list, row as i32, 1, &lang::summary(lang_now, &p.id, &p.summary));
         set_subitem(list, row as i32, 2, &p.stack);
         set_subitem(list, row as i32, 3, &p.snapshot.version);
-        set_subitem(list, row as i32, 4, &lang::maturity(lang_now, &p.maturity));
+        set_subitem(list, row as i32, 4, "…");
+        let installed_text = installed_versions.get(row).cloned().flatten().map(|v| worker::short_version(&v)).unwrap_or_else(|| "—".to_string());
+        set_subitem(list, row as i32, 5, &installed_text);
+        set_subitem(list, row as i32, 6, &lang::maturity(lang_now, &p.maturity));
         let _ = p.recommended;
     }
+    // Системные runtime-компоненты — часть таблицы, но без отдельной галочки:
+    // они ставятся автоматически по зависимостям отмеченных программ.
+    let dep_count = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).manifest.dependencies.len() };
+    if dep_count > 0 {
+        let row = programs.len();
+        let mut label = wide(lang::dependencies_label(lang_now));
+        let mut item = LVITEMW { mask: LVIF_TEXT, iItem: row as i32, iSubItem: 0, pszText: label.as_mut_ptr(), cchTextMax: 0, ..Default::default() };
+        unsafe { SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut LVITEMW as LPARAM); }
+    }
+    update_maturity_tooltips(hwnd, lang_now);
     let _ = create_child(hwnd, "STATIC", tr.folder, WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32, 0, ID_PATH_LABEL, g.body, px(24), px(538), px(178), px(28))?;
     let edit = create_child(hwnd, "EDIT", &default_dir, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | 0x0080, 0, ID_EDIT_PATH, g.body, px(206), px(532), w - px(430), px(34))?;
     let _ = edit;
@@ -209,7 +329,11 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32, 0, ID_STATUS, g.body, px(322), px(586), w - px(346), px(56))?;
     let retry = create_child(hwnd, "BUTTON", tr.retry, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_RETRY, g.body, w - px(200), px(590), px(174), px(38))?;
     unsafe { ShowWindow(retry, SW_HIDE); }
+    let stop = create_child(hwnd, "BUTTON", tr.stop, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_STOP, g.body, w - px(200), px(590), px(174), px(38))?;
+    unsafe { ShowWindow(stop, SW_HIDE); }
     let progress = create_child(hwnd, "msctls_progress32", "", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, ID_PROGRESS, g.body, px(24), px(651), w - px(48), px(24))?;
+    // Полная ссылка текущей загрузки; длинный путь аккуратно обрезается многоточием.
+    let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32 | 0x4000, 0, ID_SOURCE_LINK, g.body, px(24), px(700), w - px(48), px(24))?;
     unsafe {
         let none = wide("");
         SetWindowTheme(progress, none.as_ptr(), none.as_ptr());
@@ -223,6 +347,7 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         let mut ws = wide(s); unsafe { SendMessageW(combo, IDC_EDIT_MSG, 0, ws.as_mut_ptr() as LPARAM); }
         if i as i32 == match lang_now { Lang::Ru => 0, Lang::En => 1, Lang::Zh => 2 } { unsafe { SendMessageW(combo, IDC_SET_MSG, i, 0); } }
     }
+    UI_READY.store(true, Ordering::Relaxed);
     refresh_ui(hwnd, false);
     Ok(())
 }
@@ -244,13 +369,115 @@ fn checked_rows(hwnd: HWND) -> Vec<usize> {
     rows
 }
 
+fn display_summary(s: &AppState, p: &crate::model::ProgramCard) -> String {
+    let mut text = lang::summary(s.lang, &p.id, &p.summary);
+    if p.id == "SiaSetup" {
+        if let Some(st) = &s.self_status { text.push_str(&lang::self_note(s.lang, st)); }
+    }
+    text
+}
+
+/// Пересчитать установленные версии и единое умное правило для ВСЕХ программ:
+/// отсутствует или старее актуальной — галочка включена; актуальная или новее — снята.
+/// Ручной выбор сохраняется до следующей смены папки или нового ответа каталога.
+fn apply_smart_defaults(hwnd: HWND) {
+    let path = get_text(ctrl(hwnd, ID_EDIT_PATH)).trim().to_string();
+    let list = ctrl(hwnd, ID_LIST);
+    let (logs, summaries, installed_texts) = {
+        let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        s.install_dir = path;
+        let old_installed = s.installed.clone();
+        let old_checked = s.checked.clone();
+        let programs = s.manifest.programs.clone();
+        let mut logs = Vec::new();
+        let mut installed_texts = Vec::with_capacity(programs.len());
+        for (i, p) in programs.iter().enumerate() {
+            let installed = worker::installed_version_for(std::path::Path::new(&s.install_dir), p);
+            if let Some(slot) = s.installed.get_mut(i) { *slot = installed.clone(); }
+            let latest = effective_version(&s, &p.id);
+            let actual = match (&installed, &latest) {
+                (Some(v), Some(l)) => worker::version_cmp(v, l) >= 0,
+                _ => false,
+            };
+            let choice = !actual;
+            if let Some(v) = s.checked.get_mut(i) { *v = choice; }
+            installed_texts.push(installed.as_deref().map(worker::short_version).unwrap_or_else(|| "—".to_string()));
+            if latest.is_some() && (old_installed.get(i).cloned().flatten() != installed || old_checked.get(i).copied() != Some(choice)) {
+                logs.push(format!("АВТОВЫБОР: {} — установлено {}, актуально {}; чекбокс {}",
+                    p.id, installed.as_deref().map(worker::short_version).unwrap_or_else(|| "—".to_string()),
+                    latest.unwrap_or_else(|| "?".to_string()), if choice { "включён" } else { "снят (актуально)" }));
+            }
+        }
+        s.self_status = self_state(&s);
+        let summaries = programs.iter().map(|p| display_summary(&s, p)).collect::<Vec<_>>();
+        (logs, summaries, installed_texts)
+    };
+    for line in logs { crate::log_line(&line); }
+    for (i, text) in installed_texts.iter().enumerate() {
+        set_subitem(list, i as i32, 1, &summaries[i]);
+        set_subitem(list, i as i32, 5, text);
+    }
+    unsafe { InvalidateRect(list, std::ptr::null(), 0); }
+}
+
+/// Перечитать VERSIONINFO после шага установки. В отличие от смены папки,
+/// ручной выбор других строк сохраняется; снимается только галочка успешно
+/// установленной программы, если её версия стала актуальной/новее эталона.
+fn refresh_installed_after_install(hwnd: HWND) {
+    let path = get_text(ctrl(hwnd, ID_EDIT_PATH)).trim().to_string();
+    let list = ctrl(hwnd, ID_LIST);
+    let (logs, summaries, installed_texts) = {
+        let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        s.install_dir = path;
+        let old_installed = s.installed.clone();
+        let completed = s.installed_this_run.clone();
+        let programs = s.manifest.programs.clone();
+        let mut logs = Vec::new();
+        let mut installed_texts = Vec::with_capacity(programs.len());
+        for (i, p) in programs.iter().enumerate() {
+            let installed = worker::installed_version_for(std::path::Path::new(&s.install_dir), p);
+            if let Some(slot) = s.installed.get_mut(i) { *slot = installed.clone(); }
+            let text = installed.as_deref().map(worker::short_version).unwrap_or_else(|| "—".to_string());
+            if old_installed.get(i).cloned().flatten() != installed {
+                logs.push(format!("УСТАНОВЛЕНА ВЕРСИЯ: {} — в колонке «Установлена» теперь {text}", p.id));
+            }
+            if completed.iter().any(|id| id.eq_ignore_ascii_case(&p.id)) {
+                let latest = effective_version(&s, &p.id);
+                let actual = match (&installed, &latest) { (Some(v), Some(l)) => worker::version_cmp(v, l) >= 0, _ => false };
+                if actual && s.checked.get(i).copied().unwrap_or(false) {
+                    if let Some(slot) = s.checked.get_mut(i) { *slot = false; }
+                    logs.push(format!("ПОСЛЕ УСТАНОВКИ: {} — установлено {text}, актуально {}; чекбокс снят", p.id, latest.unwrap_or_else(|| "?".to_string())));
+                }
+            }
+            installed_texts.push(text);
+        }
+        s.self_status = self_state(&s);
+        let summaries = programs.iter().map(|p| display_summary(&s, p)).collect::<Vec<_>>();
+        (logs, summaries, installed_texts)
+    };
+    for line in logs { crate::log_line(&line); }
+    for (i, text) in installed_texts.iter().enumerate() {
+        set_subitem(list, i as i32, 1, &summaries[i]);
+        set_subitem(list, i as i32, 5, text);
+    }
+    unsafe { InvalidateRect(list, std::ptr::null(), 0); }
+}
+
 fn layout(hwnd: HWND) -> Result<(), String> {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetClientRect(hwnd, &mut rc) } == 0 { return Err("GetClientRect".to_string()); }
     let w = rc.right; let h = rc.bottom; let m = px(24);
     let list_top = px(92);
-    let list_h = (h - list_top - px(198)).max(px(160));
-    unsafe { MoveWindow(ctrl(hwnd, ID_LIST), m, list_top, w - 2 * m, list_h, 1); }
+    let list_h = (h - list_top - px(220)).max(px(160));
+    let list = ctrl(hwnd, ID_LIST);
+    unsafe { MoveWindow(list, m, list_top, w - 2 * m, list_h, 1); }
+    // На развёрнутом окне (и на широком мониторе) таблица занимает всю ширину:
+    // дополнительное место отдаём колонке «Для чего», где переносятся описания.
+    let extra = (w - px(1502)).max(0);
+    let widths = [px(190), px(585) + extra, px(230), px(104), px(140), px(110), px(85)];
+    for (i, width) in widths.iter().enumerate() {
+        unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, i, *width as LPARAM); }
+    }
     let folder_y = list_top + list_h + px(14);
     unsafe {
         MoveWindow(ctrl(hwnd, ID_PATH_LABEL), m, folder_y + px(4), px(180), px(26), 1);
@@ -260,8 +487,10 @@ fn layout(hwnd: HWND) -> Result<(), String> {
         MoveWindow(ctrl(hwnd, ID_BTN_INSTALL), m, button_y, px(280), px(46), 1);
         let retry_x = w - m - px(174);
         MoveWindow(ctrl(hwnd, ID_BTN_RETRY), retry_x, button_y + px(2), px(174), px(38), 1);
+        MoveWindow(ctrl(hwnd, ID_BTN_STOP), retry_x, button_y + px(2), px(174), px(38), 1);
         MoveWindow(ctrl(hwnd, ID_STATUS), m + px(296), button_y - px(4), retry_x - px(12) - (m + px(296)), px(66), 1);
         MoveWindow(ctrl(hwnd, ID_PROGRESS), m, button_y + px(74), w - 2 * m, px(24), 1);
+        MoveWindow(ctrl(hwnd, ID_SOURCE_LINK), m, button_y + px(106), w - 2 * m, px(24), 1);
     }
     Ok(())
 }
@@ -282,6 +511,7 @@ fn fmt_mb(lang_now: Lang, v: f64) -> String {
 
 fn progress_status(lang_now: Lang, s: &AppState) -> String {
     let tr = lang::t(lang_now); let p = &s.progress;
+    if s.cancel_requested { return tr.stopping.to_string(); }
     if p.total == 0 { return tr.op_check.to_string(); }
     let overall = s.overall_percent();
     let mut out = format!("{} {} {} {} · ", tr.step, p.step, tr.of, p.total);
@@ -305,10 +535,17 @@ fn status_text(s: &AppState, selected: usize) -> String {
     if s.catalog_loading && s.live.is_empty() { return tr.checking.to_string(); }
     if let Some(e) = &s.catalog_error { return format!("{} ({e})", tr.catalog_error); }
     match &s.outcome {
-        Outcome::Success { installed, skipped } => tr.success.replacen("{}", &installed.to_string(), 1).replacen("{}", &skipped.to_string(), 1),
+        Outcome::Success { installed, skipped } => {
+            let mut out = tr.success.replacen("{}", &installed.to_string(), 1).replacen("{}", &skipped.to_string(), 1);
+            if s.self_in_place_updated { out.push_str(lang::self_updated_suffix(s.lang)); }
+            out
+        }
+        Outcome::Cancelled => tr.cancelled.to_string(),
         Outcome::Error(e) => tr.failed.replacen("{}", e, 1),
         Outcome::None => {
-            tr.ready.replacen("{}", &selected.to_string(), 1)
+            if s.resumed_after_self_update && selected == 0 { tr.resumed_ready.to_string() }
+            else if selected == 0 { tr.all_current.to_string() }
+            else { tr.ready.replacen("{}", &selected.to_string(), 1) }
         }
     }
 }
@@ -318,9 +555,9 @@ thread_local! { static MAIN_HWND: Cell<isize> = const { Cell::new(0) }; }
 
 fn refresh_ui(hwnd: HWND, update_texts: bool) {
     MAIN_HWND.with(|m| m.set(hwnd as isize));
-    let (installing, ready, lang_now, overall, programs, live, show_retry) = {
+    let (installing, ready, lang_now, overall, programs, live, show_retry, cancel_requested) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
-        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading)
+        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading, s.cancel_requested)
     };
     let tr = lang::t(lang_now);
     let selected = checked_rows(hwnd).len();
@@ -334,28 +571,34 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         set_text(retry, tr.retry);
         ShowWindow(retry, if show_retry { SW_SHOW } else { SW_HIDE });
         EnableWindow(retry, show_retry as i32);
-        EnableWindow(btn, (ready && !installing) as i32);
+        let stop = ctrl(hwnd, ID_BTN_STOP);
+        set_text(stop, tr.stop);
+        ShowWindow(stop, if installing { SW_SHOW } else { SW_HIDE });
+        EnableWindow(stop, (installing && !cancel_requested) as i32);
+        EnableWindow(btn, (ready && !installing && selected > 0) as i32);
         SendMessageW(ctrl(hwnd, ID_PROGRESS), PBM_SETPOS, (overall * 10) as usize, 0);
         InvalidateRect(btn, std::ptr::null(), 1);
         InvalidateRect(ctrl(hwnd, ID_LIST), std::ptr::null(), 0);
     }
-    let status = {
+    let (status, source_text) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         let _ = &live;
         let txt = if installing || !live.is_empty() || s.catalog_loading || s.catalog_error.is_some() { status_text(&s, selected) } else { tr.checking.to_string() };
-        txt
+        let source = if s.progress.url.is_empty() { String::new() } else { lang::download_source(s.lang, &s.progress.source, &s.progress.url) };
+        (txt, source)
     };
     set_text(ctrl(hwnd, ID_STATUS), &status);
+    set_text(ctrl(hwnd, ID_SOURCE_LINK), &source_text);
     if update_texts {
         let _ = programs;
-        unsafe { let _ = SetWindowTextW(hwnd, wide(tr.window_title).as_ptr()); }
+        unsafe { let _ = SetWindowTextW(hwnd, wide(&lang::window_title(lang_now)).as_ptr()); }
         refresh_column_headers(hwnd, lang_now);
     }
 }
 
 fn refresh_column_headers(hwnd: HWND, lang_now: Lang) {
     let tr = lang::t(lang_now);
-    let names = [tr.col_program, tr.col_purpose, tr.col_stack, tr.col_version, tr.col_maturity];
+    let names = [tr.col_program, tr.col_purpose, tr.col_stack, tr.col_version, tr.col_github, tr.col_installed, tr.col_maturity];
     let list = ctrl(hwnd, ID_LIST);
     for (i, name) in names.iter().enumerate() {
         let mut w = wide(name);
@@ -369,24 +612,104 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     set_text(ctrl(hwnd, ID_SUBTITLE), tr.subtitle);
     set_text(ctrl(hwnd, ID_PATH_LABEL), tr.folder);
     set_text(ctrl(hwnd, ID_BTN_CHANGE), tr.change);
-    let (programs, live) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.live.clone()) };
+    let (programs, summaries, versions, github_versions, installed_versions) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.manifest.programs.clone(),
+         s.manifest.programs.iter().map(|p| display_summary(&s, p)).collect::<Vec<_>>(),
+         s.manifest.programs.iter().map(|p| effective_version(&s, &p.id).unwrap_or_else(|| p.snapshot.version.clone())).collect::<Vec<_>>(),
+         s.manifest.programs.iter().map(|p| s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone()).unwrap_or_else(|| "—".to_string())).collect::<Vec<_>>(),
+         s.installed.iter().map(|v| v.as_deref().map(worker::short_version).unwrap_or_else(|| "—".to_string())).collect::<Vec<_>>())
+    };
     let list = ctrl(hwnd, ID_LIST);
     for (i, p) in programs.iter().enumerate() {
-        set_subitem(list, i as i32, 1, &lang::summary(lang_now, &p.id, &p.summary));
-        set_subitem(list, i as i32, 4, &lang::maturity(lang_now, &p.maturity));
-        let ver = live.get(&p.id).map(|x| x.version.as_str()).unwrap_or(&p.snapshot.version);
-        set_subitem(list, i as i32, 3, ver);
+        set_subitem(list, i as i32, 1, &summaries[i]);
+        set_subitem(list, i as i32, 3, &versions[i]);
+        set_subitem(list, i as i32, 4, &github_versions[i]);
+        set_subitem(list, i as i32, 5, &installed_versions[i]);
+        set_subitem(list, i as i32, 6, &lang::maturity(lang_now, &p.maturity));
     }
+    update_maturity_tooltips(hwnd, lang_now);
     refresh_ui(hwnd, true);
 }
 
 fn apply_live_catalog(hwnd: HWND) {
-    let (programs, live) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.live.clone()) };
+    let (programs, versions, github_versions) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.manifest.programs.clone(),
+         s.manifest.programs.iter().map(|p| effective_version(&s, &p.id).unwrap_or_else(|| p.snapshot.version.clone())).collect::<Vec<_>>(),
+         s.manifest.programs.iter().map(|p| s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone()).unwrap_or_else(|| "—".to_string())).collect::<Vec<_>>())
+    };
     let list = ctrl(hwnd, ID_LIST);
     for (i, p) in programs.iter().enumerate() {
-        if let Some(l) = live.get(&p.id) { set_subitem(list, i as i32, 3, &l.version); }
+        let _ = p;
+        set_subitem(list, i as i32, 3, &versions[i]);
+        set_subitem(list, i as i32, 4, &github_versions[i]);
     }
+    apply_smart_defaults(hwnd);
     refresh_ui(hwnd, false);
+}
+
+/// Стандартные системные Tooltip'ы для мини-шкал готовности. Каждая шкала —
+/// отдельная зона наведения с полным локализованным текстом зрелости.
+fn update_maturity_tooltips(hwnd: HWND, lang_now: Lang) {
+    let list = ctrl(hwnd, ID_LIST);
+    let tooltip = unsafe {
+        match TOOLTIPS.get() {
+            Some(&h) => h as HWND,
+            None => {
+                let h = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, std::ptr::null(), WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                        0, 0, 0, 0, hwnd, std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null_mut());
+                if h.is_null() { return; }
+                let _ = TOOLTIPS.set(h as isize);
+                h
+            }
+        }
+    };
+    let (programs, deps_count) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.manifest.programs.clone(), s.manifest.dependencies.len())
+    };
+    unsafe {
+        SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 420);
+        SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_INITIAL as usize, 400);
+    }
+    let mut widths: [i32; 7] = [0; 7];
+    for i in 0..7 { widths[i] = unsafe { SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) } as i32; }
+    let maturity_x: i32 = widths[..6].iter().sum();
+    let texts_lock = TOOLTIP_TEXTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut texts = texts_lock.lock().unwrap_or_else(|e| e.into_inner());
+    for row in 0..(programs.len() + deps_count) {
+        // Сначала убираем старое описание (при смене языка), затем добавляем новое.
+        let mut remove = TTTOOLINFOW { cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32, hwnd: list, uId: row + 1, ..Default::default() };
+        unsafe { SendMessageW(tooltip, TTM_DELTOOLW, 0, &mut remove as *mut TTTOOLINFOW as LPARAM); }
+    }
+    // Текст Tooltip должен жить, пока существует инструмент: держим буферы
+    // в общем хранилище, иначе после RETURN указатели станут висячими.
+    texts.clear();
+    for row in 0..programs.len() {
+        let p = &programs[row];
+        let mut rr: RECT = unsafe { std::mem::zeroed() };
+        rr.left = 0;
+        unsafe { SendMessageW(list, LVM_GETITEMRECT, row, &mut rr as *mut RECT as LPARAM); }
+        if rr.bottom <= rr.top { continue; }
+        texts.push(wide(&lang::maturity(lang_now, &p.maturity)));
+        let text_ptr = texts.last_mut().map(|v| v.as_mut_ptr()).unwrap_or(std::ptr::null_mut());
+        let bar_left = maturity_x + px(8);
+        let bar_top = rr.top + px(12);
+        let rect = RECT { left: bar_left - px(3), top: bar_top - px(3), right: bar_left + px(60) + px(3), bottom: bar_top + px(9) + px(3) };
+        let mut ti = TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd: list,
+            uId: row + 1,
+            rect,
+            hinst: unsafe { GetModuleHandleW(std::ptr::null()) },
+            lpszText: text_ptr,
+            lParam: 0,
+            lpReserved: std::ptr::null_mut(),
+        };
+        unsafe { SendMessageW(tooltip, TTM_ADDTOOLW, 0, &mut ti as *mut TTTOOLINFOW as LPARAM); }
+    }
 }
 
 fn on_language_change(hwnd: HWND) {
@@ -404,6 +727,8 @@ fn retry_catalog(hwnd: HWND) {
         s.catalog_loading = true;
         s.catalog_error = None;
         s.live.clear();
+        s.github.clear();
+        s.self_status = None;
         s.outcome = Outcome::None;
     }
     refresh_ui(hwnd, false);
@@ -447,6 +772,99 @@ fn draw_owner_button(d: *mut DRAWITEMSTRUCT) {
     }
 }
 
+fn maturity_percent(maturity: &str) -> (u32, COLORREF) {
+    match maturity.trim() {
+        "Полностью реализована" => (100, rgb(30, 142, 62)),
+        "Базовый функционал готов" => (65, rgb(232, 93, 0)),
+        "В активной разработке" => (30, rgb(217, 130, 43)),
+        _ => (0, rgb(160, 150, 140)),
+    }
+}
+
+fn draw_maturity_bar(hdc: HDC, left: i32, top: i32, maturity: &str) {
+    unsafe {
+        let (percent, color) = maturity_percent(maturity);
+        let width = px(60);
+        let height = px(9);
+        let track = CreateSolidBrush(rgb(229, 221, 211));
+        let full = RECT { left, top, right: left + width, bottom: top + height };
+        FillRect(hdc, &full, track);
+        DeleteObject(track as HGDIOBJ);
+        if percent > 0 {
+            let fill_width = ((width as f64) * percent as f64 / 100.0).round() as i32;
+            let fill = CreateSolidBrush(color);
+            let done = RECT { left, top, right: left + fill_width.max(1), bottom: top + height };
+            FillRect(hdc, &done, fill);
+            DeleteObject(fill as HGDIOBJ);
+        }
+    }
+}
+
+/// Строка «Системные компоненты»: три компактные строки runtime в общей таблице.
+/// Галочки у них нет — компоненты ставятся автоматически по зависимостям программ.
+fn draw_dependencies_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW, rr: RECT) -> LRESULT {
+    unsafe {
+        let list = ctrl(hwnd, ID_LIST);
+        let hdc = (*cd).nmcd.hdc;
+        let g = gdi();
+        let tint = CreateSolidBrush(rgb(249, 245, 239));
+        FillRect(hdc, &rr, tint);
+        DeleteObject(tint as HGDIOBJ);
+        let (lang_now, deps) = {
+            let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+            let rows = s.manifest.dependencies.values().map(|d| {
+                (lang::dependency_name(s.lang, d), lang::dependency_stack(s.lang, d), d.version.clone(), worker::dep_installed(d))
+            }).collect::<Vec<_>>();
+            (s.lang, rows)
+        };
+        let mut widths: [i32; 7] = [0; 7];
+        for i in 0..7 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
+        let old_font = SelectObject(hdc, g.small as HGDIOBJ);
+        SetBkMode(hdc, 1);
+        SetTextColor(hdc, text_dark());
+        let top = rr.top + px(2);
+        let step = px(18);
+        // Название блока — в первой колонке, обычной жирной строкой с переносом.
+        let old_bold = SelectObject(hdc, g.bold as HGDIOBJ);
+        let mut label = wide(lang::dependencies_label(lang_now));
+        let mut label_rc = RECT { left: rr.left + px(8), top: top + px(2), right: rr.left + widths[0] - px(6), bottom: rr.bottom - px(2) };
+        DrawTextW(hdc, label.as_mut_ptr(), -1, &mut label_rc, 0x10 | 0x2000 | 0x800);
+        SelectObject(hdc, g.small as HGDIOBJ);
+        let mut x = rr.left + widths[0];
+        for (col, width) in widths.iter().enumerate().skip(1) {
+            for (k, (name, stack, version, installed)) in deps.iter().enumerate() {
+                let y = top + k as i32 * step;
+                let text = match col {
+                    1 => name.as_str(),
+                    2 => stack,
+                    3 => version.as_str(),
+                    4 | 5 => "—",
+                    _ => lang::dependency_status(lang_now, *installed),
+                };
+                let (left_pad, right_pad) = if col == 6 { (px(4), px(2)) } else { (px(8), px(6)) };
+                let mut rc = RECT { left: x + left_pad, top: y, right: x + *width - right_pad, bottom: rr.bottom - px(2) };
+                if rc.right > rc.left {
+                    let mut wt = wide(text);
+                    let old = if col == 6 {
+                        SetTextColor(hdc, if *installed { rgb(30, 142, 62) } else { rgb(190, 54, 43) });
+                        SelectObject(hdc, g.tiny as HGDIOBJ)
+                    } else { old_font };
+                    DrawTextW(hdc, wt.as_mut_ptr(), -1, &mut rc, 0x20 | 0x800);
+                    if col == 6 { SelectObject(hdc, old); SetTextColor(hdc, text_dark()); }
+                }
+            }
+            x += *width;
+        }
+        SelectObject(hdc, old_bold);
+        SelectObject(hdc, old_font);
+        let line = CreateSolidBrush(rgb(229, 221, 211));
+        let sep = RECT { left: rr.left, top: rr.bottom - px(1).max(1), right: rr.right, bottom: rr.bottom };
+        FillRect(hdc, &sep, line);
+        DeleteObject(line as HGDIOBJ);
+        CDRF_SKIPDEFAULT as LRESULT
+    }
+}
+
 /// Полная отрисовка строки ListView: всё содержимое прижато к верхнему краю,
 /// чекбокс крупный и рисуется своим состоянием, снизу — тонкий разделитель #E5DDD3.
 fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
@@ -460,17 +878,21 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
         rr.left = 0;
         SendMessageW(list, LVM_GETITEMRECT, row as usize, &mut rr as *mut RECT as LPARAM);
         if rr.right <= rr.left || rr.bottom <= rr.top { return CDRF_DODEFAULT as LRESULT; }
-        let (p_name, p_summary, p_stack, p_version, p_maturity, checked) = {
+        let program_count = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).manifest.programs.len() };
+        if row as usize >= program_count { return draw_dependencies_row(hwnd, cd, rr); }
+        let (p_name, p_summary, p_stack, p_version, p_github, p_installed, p_maturity, checked) = {
             let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
             let Some(p) = s.manifest.programs.get(row as usize) else { return CDRF_DODEFAULT as LRESULT; };
-            let ver = s.live.get(&p.id).map(|l| l.version.clone()).unwrap_or_else(|| p.snapshot.version.clone());
-            (p.id.clone(), lang::summary(s.lang, &p.id, &p.summary), p.stack.clone(), ver, lang::maturity(s.lang, &p.maturity), s.checked.get(row as usize).copied().unwrap_or(false))
+            let ver = effective_version(&s, &p.id).unwrap_or_else(|| p.snapshot.version.clone());
+            let gh = s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone()).unwrap_or_else(|| "—".to_string());
+            let installed = s.installed.get(row as usize).cloned().flatten().map(|v| worker::short_version(&v)).unwrap_or_else(|| "—".to_string());
+            (p.id.clone(), display_summary(&s, p), p.stack.clone(), ver, gh, installed, p.maturity.clone(), s.checked.get(row as usize).copied().unwrap_or(false))
         };
         let hdc = (*cd).nmcd.hdc;
         let g = gdi();
         FillRect(hdc, &rr, g.white as HBRUSH);
-        let mut widths: [i32; 5] = [0; 5];
-        for i in 0..5 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
+        let mut widths: [i32; 7] = [0; 7];
+        for i in 0..7 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
         let top = rr.top + px(5);
         let old_font = SelectObject(hdc, g.body as HGDIOBJ);
         SetBkMode(hdc, 1);
@@ -478,12 +900,20 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
         let mut x = rr.left;
         for (col, width) in widths.iter().enumerate() {
             if *width <= 0 { x += *width; continue; }
+            if col == 6 {
+                // Компактная цветная мини-шкала готовности вместо текста.
+                draw_maturity_bar(hdc, x + px(8), top + px(7), &p_maturity);
+                x += *width;
+                continue;
+            }
             let (text, left, wrap) = match col {
                 0 => (p_name.as_str(), x + px(8) + g.check_size + px(8), false),
                 1 => (p_summary.as_str(), x + px(8), true),
                 2 => (p_stack.as_str(), x + px(8), false),
                 3 => (p_version.as_str(), x + px(8), false),
-                _ => (p_maturity.as_str(), x + px(8), false),
+                4 => (p_github.as_str(), x + px(8), false),
+                5 => (p_installed.as_str(), x + px(8), false),
+                _ => (p_installed.as_str(), x + px(8), false),
             };
             let mut rc = RECT { left, top, right: x + *width - px(6), bottom: rr.bottom - px(4) };
             if rc.right > rc.left {
@@ -502,6 +932,17 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
         FillRect(hdc, &sep, line);
         DeleteObject(line as HGDIOBJ);
         CDRF_SKIPDEFAULT as LRESULT
+    }
+}
+
+fn request_cancel(hwnd: HWND) {
+    let changed = {
+        let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        if s.installing && !s.cancel_requested { s.cancel_requested = true; true } else { false }
+    };
+    if changed {
+        crate::log_line("ПОЛЬЗОВАТЕЛЬ: нажата кнопка «Стоп» — запрошена остановка текущей установки");
+        refresh_ui(hwnd, false);
     }
 }
 
@@ -602,20 +1043,23 @@ pub fn run_ui() -> Result<(), String> {
         if unsafe { RegisterClassW(&wc) } == 0 { return Err("RegisterClassW не удался".to_string()); }
     }
     let class_name = wide("SiaSetupWindow");
-    let title = wide(lang::t(initial_lang).window_title);
-    let dpi = unsafe { GetDpiForSystem() };
+    let title = wide(&lang::window_title(initial_lang));
+    let requested = TEST_DPI.load(Ordering::Relaxed);
+    let dpi = if requested > 0 { requested } else { unsafe { GetDpiForSystem() } };
     DPI.store(dpi.max(96), Ordering::Relaxed);
-    let mut rc = RECT { left: 0, top: 0, right: px(1280), bottom: px(760) };
+    let mut rc = RECT { left: 0, top: 0, right: px(1502), bottom: px(760) };
     unsafe { AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, 0, 0); }
     let ww = rc.right - rc.left; let wh = rc.bottom - rc.top;
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }; let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let hwnd = unsafe { CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, ((sw - ww) / 2).max(0), ((sh - wh) / 2).max(0), ww, wh, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null()) };
+    // SiaSetup стартует сразу развёрнутым на весь доступный рабочий стол.
+    // Обычные размеры ниже остаются для кнопки «Восстановить».
+    let hwnd = unsafe { CreateWindowExW(0, class_name.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_MAXIMIZE, ((sw - ww) / 2).max(0), ((sh - wh) / 2).max(0), ww, wh, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null()) };
     if hwnd.is_null() { return Err("CreateWindowExW не удался".to_string()); }
-    crate::log_line("run_ui: окно создано");
+    crate::log_line("run_ui: окно создано; запуск сразу развёрнутым на весь экран");
     unsafe {
         let pref: i32 = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const i32 as *const c_void, std::mem::size_of::<i32>() as u32);
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_SHOWMAXIMIZED);
         UpdateWindow(hwnd);
         if CAPTURE_PATH.get().is_some() {
             let h = hwnd as isize;
@@ -662,10 +1106,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             let id = (wparam & 0xffff) as i32;
             let code = ((wparam >> 16) & 0xffff) as u32;
-            if id == ID_BTN_CHANGE && code == BN_CLICKED {
+            if id == ID_EDIT_PATH && code == EN_CHANGE {
+                let has_live = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.live.contains_key("SiaSetup") && !s.installing };
+                if UI_READY.load(Ordering::Relaxed) && has_live {
+                    apply_smart_defaults(hwnd);
+                    refresh_ui(hwnd, false);
+                }
+                0
+            } else if id == ID_BTN_CHANGE && code == BN_CLICKED {
                 if let Some(path) = browse_folder(hwnd) { set_text(ctrl(hwnd, ID_EDIT_PATH), &path); }
                 0
             } else if id == ID_BTN_INSTALL && code == BN_CLICKED { start_install(hwnd); 0 }
+            else if id == ID_BTN_STOP && code == BN_CLICKED { request_cancel(hwnd); 0 }
             else if id == ID_BTN_RETRY && code == BN_CLICKED { retry_catalog(hwnd); 0 }
             else if id == ID_LANG && code == CBN_SELCHANGE { on_language_change(hwnd); 0 }
             else { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -717,13 +1169,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     refresh_ui(hwnd, false);
                     start_install(hwnd);
                 }
+            } else if let Some((base, ids)) = AUTO_RESUME.get() {
+                if !RESUME_STARTED.swap(true, Ordering::Relaxed) {
+                    crate::log_line(&format!("АВТОПРОДОЛЖЕНИЕ: новая версия {} запущена автоматически; папка \"{}\"; осталось программ: {}", env!("CARGO_PKG_VERSION"), base, ids.len()));
+                    set_text(ctrl(hwnd, ID_EDIT_PATH), base);
+                    let programs = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).manifest.programs.clone() };
+                    for (i, p) in programs.iter().enumerate() { set_checked(ctrl(hwnd, ID_LIST), i as i32, ids.iter().any(|x| x.eq_ignore_ascii_case(&p.id))); }
+                    refresh_ui(hwnd, false);
+                    if ids.is_empty() {
+                        crate::log_line("АВТОПРОДОЛЖЕНИЕ: других выбранных программ нет — окно новой версии готово");
+                    } else {
+                        start_install(hwnd);
+                    }
+                }
             }
             0
         }
         m if m == WM_APP_PROGRESS => { refresh_ui(hwnd, false); 0 }
+        m if m == WM_APP_REFRESH => { refresh_installed_after_install(hwnd); refresh_ui(hwnd, false); 0 }
         m if m == WM_APP_FINISHED => {
+            refresh_installed_after_install(hwnd);
             refresh_ui(hwnd, false);
-            if UI_TEST.get().is_some() && (CAPTURE_PATH.get().is_none() || CAPTURE_DONE.load(Ordering::Relaxed)) {
+            let restarting = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).restarting };
+            if restarting || (UI_TEST.get().is_some() && (CAPTURE_PATH.get().is_none() || CAPTURE_DONE.load(Ordering::Relaxed))) {
                 DestroyWindow(hwnd);
             }
             0

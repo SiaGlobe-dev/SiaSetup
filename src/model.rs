@@ -27,7 +27,19 @@ pub struct ProgramCard {
     pub maturity: String,
     pub deps: Vec<String>,
     pub recommended: bool,
+    /// Путь относительно выбранной папки установки. У SiaSetup это корневой
+    /// SiaSetup.exe, у остальных программ — подпапка с их ID.
+    #[serde(default)]
+    pub target_rel: Option<String>,
     pub snapshot: Snapshot,
+}
+
+impl ProgramCard {
+    pub fn target_rel(&self) -> String {
+        self.target_rel.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+            if self.id == "SiaSetup" { "SiaSetup.exe".to_string() } else { self.id.clone() }
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -63,13 +75,52 @@ pub struct LiveRelease {
     pub size: u64,
 }
 
+/// Проверенный последний стабильный релиз GitHub: ZIP и его SHA-256 из
+/// SHA256SUMS.txt этого же релиза. GitHub — основной канал, Store — резерв.
+#[derive(Clone, Debug)]
+pub struct GitHubOffer {
+    pub repo: String,
+    pub tag: String,
+    pub version: String,
+    pub file_name: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    pub page_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum GitHubLookup {
+    Offer(GitHubOffer),
+    Unavailable(String),
+}
+
+impl GitHubLookup {
+    pub fn offer(&self) -> Option<&GitHubOffer> {
+        match self { Self::Offer(o) => Some(o), Self::Unavailable(_) => None }
+    }
+    pub fn problem(&self) -> Option<&str> {
+        match self { Self::Unavailable(e) => Some(e), Self::Offer(_) => None }
+    }
+}
+
+impl GitHubOffer {
+    pub fn as_release(&self) -> LiveRelease {
+        LiveRelease { version: self.version.clone(), url: self.url.clone(), sha256: self.sha256.clone(), size: self.size }
+    }
+}
+
 impl Manifest {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let m: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("вшитый манифест не разобран: {e}"))?;
         if m.schema != "sia.setup.manifest/1" { return Err(format!("неизвестная схема вшитого манифеста: {}", m.schema)); }
         if m.programs.is_empty() { return Err("вшитый манифест не содержит программ".to_string()); }
+        if m.programs.first().map(|p| p.id.as_str()) != Some("SiaSetup") {
+            return Err("вшитый манифест: первой строкой должен быть SiaSetup".to_string());
+        }
         for p in &m.programs {
-            if p.summary.trim().is_empty() || p.stack.trim().is_empty() || p.maturity.trim().is_empty() || p.deps.is_empty() {
+            if p.summary.trim().is_empty() || p.stack.trim().is_empty() || p.maturity.trim().is_empty()
+                || (p.deps.is_empty() && p.id != "SiaSetup") {
                 return Err(format!("в манифесте не заполнена карточка {}", p.id));
             }
             for d in &p.deps {

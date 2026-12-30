@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-changed=assets/SiaSetup.ico");
+    println!("cargo:rerun-if-changed=assets/sia-globe-logo.png");
     println!("cargo:rerun-if-env-changed=SIASETUP_MANIFEST_PATH");
     println!("cargo:rerun-if-env-changed=SIA_BUILD_DATE");
     let manifest_src = env::var("SIASETUP_MANIFEST_PATH").expect(

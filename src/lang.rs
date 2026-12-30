@@ -9,15 +9,22 @@ pub struct T {
     pub col_purpose: &'static str,
     pub col_stack: &'static str,
     pub col_version: &'static str,
+    pub col_github: &'static str,
+    pub col_installed: &'static str,
     pub col_maturity: &'static str,
     pub folder: &'static str,
     pub change: &'static str,
     pub retry: &'static str,
     pub install: &'static str,
     pub installing: &'static str,
+    pub stop: &'static str,
+    pub stopping: &'static str,
+    pub cancelled: &'static str,
     pub checking: &'static str,
     pub catalog_error: &'static str,
     pub ready: &'static str,
+    pub all_current: &'static str,
+    pub resumed_ready: &'static str,
     pub none_selected: &'static str,
     pub success: &'static str,
     pub failed: &'static str,
@@ -44,59 +51,73 @@ pub fn t(l: Lang) -> &'static T {
     }
 }
 
+pub fn window_title(l: Lang) -> String {
+    t(l).window_title.replacen("{}", env!("CARGO_PKG_VERSION"), 1)
+}
+
 static RU: T = T {
-    window_title: "SiaSetup — установка программ SiaGlobe",
-    subtitle: "Автономный установщик · актуальные версии из Sia Store",
-    col_program: "Программа", col_purpose: "Для чего", col_stack: "Стек", col_version: "Версия", col_maturity: "Готовность",
+    window_title: "SiaSetup {} — SiaGlobe © 2026 · Сайт: https://siaplc.ru · Разработчик: Elena Me · https://vk.ru/siaplc · Лицензия: MIT",
+    subtitle: "Автономный установщик · загрузка с GitHub, резерв — Sia Store",
+    col_program: "Программа", col_purpose: "Для чего", col_stack: "Стек", col_version: "Store", col_github: "Версия GitHub", col_installed: "Установлена", col_maturity: "Готовность",
     folder: "Папка установки:", change: "Изменить...", retry: "Повторить", install: "Установить выбранные ({})", installing: "Установка...",
-    checking: "Проверяю актуальные версии в Sia Store…",
+    stop: "Стоп", stopping: "Останавливаю установку…", cancelled: "Установка остановлена пользователем. Временные загрузки удалены; можно изменить выбор и запустить снова.",
+    checking: "Проверяю актуальные версии на GitHub и в Sia Store…",
     catalog_error: "Каталог Sia Store недоступен — установка заблокирована. Проверьте сеть и нажмите «Повторить».",
     ready: "Отмечено программ: {}. Проверьте выбор и нажмите «Установить».",
+    all_current: "Все выбранные программы актуальны.",
+    resumed_ready: "SiaSetup обновлён и перезапущен. Других выбранных программ нет — отметьте нужные или закройте окно.",
     none_selected: "Отметьте хотя бы одну программу.",
     success: "Готово. Установлено: {}, уже было установлено: {}.",
     failed: "Установка не завершена: {}",
     step: "Шаг", of: "из", mb: "МБ",
     op_check: "Проверка зависимостей…", op_download_dep: "Скачивание компонента", op_install_dep: "Установка компонента",
     op_download_prog: "Скачивание программы", op_verify: "Проверка SHA-256", op_extract: "Распаковка архива", op_copy: "Установка файлов", op_done: "Завершение",
-    browse_title: "Выберите базовую папку установки", busy_close: "Дождитесь завершения установки: файлы ещё записываются.",
+    browse_title: "Выберите базовую папку установки", busy_close: "Идёт установка. Чтобы прервать её, нажмите «Стоп».",
 };
 static EN: T = T {
-    window_title: "SiaSetup — install SiaGlobe programs",
-    subtitle: "Standalone installer · current versions from Sia Store",
-    col_program: "Program", col_purpose: "Purpose", col_stack: "Stack", col_version: "Version", col_maturity: "Maturity",
+    window_title: "SiaSetup {} — SiaGlobe © 2026 · Website: https://siaplc.ru · Developer: Elena Me · https://vk.ru/siaplc · License: MIT",
+    subtitle: "Standalone installer · downloads from GitHub, Sia Store fallback",
+    col_program: "Program", col_purpose: "Purpose", col_stack: "Stack", col_version: "Store", col_github: "GitHub version", col_installed: "Installed", col_maturity: "Maturity",
     folder: "Install folder:", change: "Browse...", retry: "Retry", install: "Install selected ({})", installing: "Installing...",
-    checking: "Checking current versions in Sia Store…",
+    stop: "Stop", stopping: "Stopping installation…", cancelled: "Installation stopped by the user. Temporary downloads were removed; you can change the selection and start again.",
+    checking: "Checking current versions on GitHub and in Sia Store…",
     catalog_error: "The Sia Store catalogue is unavailable — installation is locked. Check the network and press Retry.",
     ready: "Programs checked: {}. Review the selection and press Install.",
+    all_current: "All selected programs are up to date.",
+    resumed_ready: "SiaSetup has been updated and restarted. No other programs were selected — choose the ones you need or close the window.",
     none_selected: "Select at least one program.",
     success: "Done. Installed: {}, already installed: {}.",
     failed: "Installation did not finish: {}",
     step: "Step", of: "of", mb: "MB",
     op_check: "Checking dependencies…", op_download_dep: "Downloading component", op_install_dep: "Installing component",
     op_download_prog: "Downloading program", op_verify: "Verifying SHA-256", op_extract: "Extracting archive", op_copy: "Installing files", op_done: "Finishing",
-    browse_title: "Choose the installation base folder", busy_close: "Wait for installation to finish: files are still being written.",
+    browse_title: "Choose the installation base folder", busy_close: "Installation is running. Press Stop to cancel it.",
 };
 static ZH: T = T {
-    window_title: "SiaSetup — 安装 SiaGlobe 程序",
-    subtitle: "独立安装器 · 从 Sia Store 获取最新版本",
-    col_program: "程序", col_purpose: "用途", col_stack: "技术栈", col_version: "版本", col_maturity: "成熟度",
+    window_title: "SiaSetup {} — SiaGlobe © 2026 · 网站：https://siaplc.ru · 开发者：Elena Me · https://vk.ru/siaplc · 许可证：MIT",
+    subtitle: "独立安装器 · 优先从 GitHub 下载，Sia Store 备用",
+    col_program: "程序", col_purpose: "用途", col_stack: "技术栈", col_version: "Store", col_github: "GitHub 版本", col_installed: "已安装", col_maturity: "成熟度",
     folder: "安装文件夹：", change: "更改...", retry: "重试", install: "安装所选 ({})", installing: "正在安装...",
-    checking: "正在检查 Sia Store 中的最新版本…",
+    stop: "停止", stopping: "正在停止安装…", cancelled: "用户已停止安装。临时下载已删除；可以更改选择后重新开始。",
+    checking: "正在检查 GitHub 和 Sia Store 中的最新版本…",
     catalog_error: "无法访问 Sia Store 目录，安装已锁定。请检查网络并点击“重试”。",
     ready: "已勾选程序：{}。请确认选择并点击“安装”。",
+    all_current: "所有已选程序均为最新版本。",
+    resumed_ready: "SiaSetup 已更新并重新启动。没有其他已选程序——请选择需要的程序或关闭窗口。",
     none_selected: "请至少选择一个程序。",
     success: "完成。已安装：{}，原本已安装：{}。",
     failed: "安装未完成：{}",
     step: "步骤", of: "/", mb: "MB",
     op_check: "正在检查依赖…", op_download_dep: "正在下载组件", op_install_dep: "正在安装组件",
     op_download_prog: "正在下载程序", op_verify: "正在校验 SHA-256", op_extract: "正在解压归档", op_copy: "正在安装文件", op_done: "正在收尾",
-    browse_title: "选择安装基础文件夹", busy_close: "请等待安装完成：文件仍在写入。",
+    browse_title: "选择安装基础文件夹", busy_close: "安装正在进行。要中止安装，请点击“停止”。",
 };
 
 pub fn summary(lang: Lang, id: &str, original: &str) -> String {
     match lang {
         Lang::Ru => original.to_string(),
         Lang::En => match id {
+            "SiaSetup" => "Standalone installer and manager of the SiaGlobe program bundle.".to_string(),
             "SiaPLC-FBD-Mini" => "Visual logic editor and program compiler for PLC and ESP32.".to_string(),
             "SiaPLC-HMI-Mini" => "Builder for touch and web control panels.".to_string(),
             "SiaPLC-Flasher" => "Quick USB flashing utility for ESP32-S3 controllers.".to_string(),
@@ -105,6 +126,7 @@ pub fn summary(lang: Lang, id: &str, original: &str) -> String {
             _ => original.to_string(),
         },
         Lang::Zh => match id {
+            "SiaSetup" => "SiaGlobe 程序套件的独立安装器和管理器。".to_string(),
             "SiaPLC-FBD-Mini" => "用于 PLC 和 ESP32 的逻辑可视化编辑器与程序编译器。".to_string(),
             "SiaPLC-HMI-Mini" => "触摸屏和网页控制面板的构造器。".to_string(),
             "SiaPLC-Flasher" => "通过 USB 快速烧录 ESP32-S3 控制器的工具。".to_string(),
@@ -112,6 +134,39 @@ pub fn summary(lang: Lang, id: &str, original: &str) -> String {
             "SiaPLC-AiStudio" => "用于生成电路图、脚本和诊断的 AI 助手。".to_string(),
             _ => original.to_string(),
         },
+    }
+}
+
+/// Короткий комментарий к первой строке SiaSetup: доступно обновление,
+/// требуется установка в целевую папку или там уже лежит актуальная копия.
+pub fn self_note(lang: Lang, state: &crate::app::SelfState) -> String {
+    use crate::app::SelfState;
+    match (lang, state) {
+        (Lang::Ru, SelfState::UpdateAvailable { current, latest }) => format!(" · Обновление: {current} → {latest}."),
+        (Lang::Ru, SelfState::InstallNeeded) => " · Установить в целевую папку.".to_string(),
+        (Lang::Ru, SelfState::UpToDate) => " · Копия актуальна.".to_string(),
+        (Lang::En, SelfState::UpdateAvailable { current, latest }) => format!(" · Update: {current} → {latest}."),
+        (Lang::En, SelfState::InstallNeeded) => " · Install into target folder.".to_string(),
+        (Lang::En, SelfState::UpToDate) => " · Target copy is current.".to_string(),
+        (Lang::Zh, SelfState::UpdateAvailable { current, latest }) => format!(" · 更新：{current} → {latest}。"),
+        (Lang::Zh, SelfState::InstallNeeded) => " · 需安装到目标文件夹。".to_string(),
+        (Lang::Zh, SelfState::UpToDate) => " · 目标副本已最新。".to_string(),
+    }
+}
+
+pub fn self_updated_suffix(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Ru => " SiaSetup обновлён на месте — перезапустите его, чтобы работать с новой версией.",
+        Lang::En => " SiaSetup was updated in place — restart it to run the new version.",
+        Lang::Zh => " SiaSetup 已就地更新——请重新启动以使用新版本。",
+    }
+}
+
+pub fn download_source(lang: Lang, source: &str, url: &str) -> String {
+    match lang {
+        Lang::Ru => format!("Источник загрузки: {source} · {url}"),
+        Lang::En => format!("Download source: {source} · {url}"),
+        Lang::Zh => format!("下载来源：{source} · {url}"),
     }
 }
 
@@ -130,5 +185,36 @@ pub fn maturity(lang: Lang, original: &str) -> String {
             "В активной разработке" => "积极开发中".to_string(),
             _ => original.to_string(),
         },
+    }
+}
+
+pub fn dependencies_label(lang: Lang) -> &'static str {
+    match lang { Lang::Ru => "Системные компоненты", Lang::En => "System components", Lang::Zh => "系统组件" }
+}
+
+pub fn dependency_name(_lang: Lang, dep: &crate::model::Dependency) -> String {
+    match dep.kind.as_str() {
+        "dotnet-desktop" => format!(".NET {} Desktop Runtime", dep.major.unwrap_or(0)),
+        "webview2" => "WebView2 Runtime".to_string(),
+        _ => dep.id.clone(),
+    }
+}
+
+pub fn dependency_stack(_lang: Lang, dep: &crate::model::Dependency) -> &'static str {
+    match dep.kind.as_str() {
+        "dotnet-desktop" => ".NET Desktop Runtime · x64",
+        "webview2" => "WebView2 Runtime · x64",
+        _ => "Системный компонент",
+    }
+}
+
+pub fn dependency_status(lang: Lang, installed: bool) -> &'static str {
+    match (lang, installed) {
+        (Lang::Ru, true) => "Установлена",
+        (Lang::Ru, false) => "Не установлена (авто)",
+        (Lang::En, true) => "Installed",
+        (Lang::En, false) => "Not installed (auto)",
+        (Lang::Zh, true) => "已安装",
+        (Lang::Zh, false) => "未安装（自动）",
     }
 }
