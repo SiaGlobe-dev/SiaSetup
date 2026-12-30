@@ -250,6 +250,7 @@ fn main() {
             if !runtime_control::is_elevated() {
                 return Err("SiaSetup: повышенный процесс не получил права администратора; файлы и службы не изменялись".to_string());
             }
+            worker::set_elevated_progress_path(worker::elevated_progress_path(&result_path));
             let catalog = worker::fetch_live().map_err(|e| format!("SiaSetup: не загрузить каталог для установки: {e}"))?;
             let selected = {
                 let mut s = shared().lock().unwrap_or_else(|e| e.into_inner());

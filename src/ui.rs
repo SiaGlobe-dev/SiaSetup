@@ -549,7 +549,9 @@ fn file_progress_text(lang_now: Lang, p: &crate::app::ProgressState) -> String {
 fn progress_status(lang_now: Lang, s: &AppState) -> String {
     let tr = lang::t(lang_now); let p = &s.progress;
     if s.cancel_requested { return tr.stopping.to_string(); }
-    if p.total == 0 { return tr.op_check.to_string(); }
+    if p.total == 0 {
+        return if p.item.is_empty() { tr.op_check.to_string() } else { p.item.clone() };
+    }
     let overall = s.overall_percent();
     let mut out = format!("{} {} {} {} · ", tr.step, p.step, tr.of, p.total);
     if !p.item.is_empty() { out.push_str(&p.item); out.push_str(" · "); }

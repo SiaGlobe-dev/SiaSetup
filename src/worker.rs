@@ -8,9 +8,9 @@ use std::fs;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::MutexGuard;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HWND, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
@@ -28,10 +28,113 @@ fn post(hwnd: isize, msg: u32) {
     unsafe { PostMessageW(hwnd as HWND, msg, 0, 0); }
 }
 
-fn signal_progress(hwnd: isize, f: impl FnOnce(&mut ProgressState)) {
+/// Файл, через который скрытый повышенный SiaSetup передаёт свой прогресс
+/// родительскому окну. Путь задаётся только в дочернем elevated-процессе.
+static PROGRESS_RELAY_PATH: OnceLock<PathBuf> = OnceLock::new();
+static PROGRESS_RELAY_LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn progress_op_code(op: &Op) -> u64 {
+    match op {
+        Op::CheckingDeps => 0, Op::DownloadingDep => 1, Op::InstallingDep => 2,
+        Op::DownloadingProgram => 3, Op::Verifying => 4, Op::Extracting => 5,
+        Op::Copying => 6, Op::Done => 7,
+    }
+}
+
+fn progress_op_from_code(code: u64) -> Op {
+    match code {
+        1 => Op::DownloadingDep, 2 => Op::InstallingDep, 3 => Op::DownloadingProgram,
+        4 => Op::Verifying, 5 => Op::Extracting, 6 => Op::Copying, 7 => Op::Done,
+        _ => Op::CheckingDeps,
+    }
+}
+
+pub fn elevated_progress_path(result_path: &str) -> PathBuf {
+    PathBuf::from(format!("{result_path}.progress"))
+}
+
+pub fn set_elevated_progress_path(path: PathBuf) {
+    let _ = PROGRESS_RELAY_PATH.set(path);
+}
+
+/// Атомарный снимок прогресса для родителя. Файл обновляется не чаще 10 раз
+/// в секунду, чтобы быстрый WinHTTP-поток не создавал лишнюю дисковую нагрузку.
+fn progress_relay_value(progress: &ProgressState) -> serde_json::Value {
+    serde_json::json!({
+        "active": progress.active,
+        "step": progress.step,
+        "total": progress.total,
+        "item": progress.item,
+        "op": progress_op_code(&progress.op),
+        "bytes_done": progress.bytes_done,
+        "bytes_total": progress.bytes_total,
+        "source": progress.source,
+        "url": progress.url,
+        "percent": progress.percent,
+        "fraction": progress.fraction,
+        "speed_bps": progress.speed_bps
+    })
+}
+
+fn write_progress_relay(progress: &ProgressState) {
+    let Some(path) = PROGRESS_RELAY_PATH.get() else { return; };
     {
+        let Ok(mut last) = PROGRESS_RELAY_LAST.lock() else { return; };
+        if last.map(|t| t.elapsed() < Duration::from_millis(100)).unwrap_or(false) { return; }
+        *last = Some(Instant::now());
+    }
+    let value = progress_relay_value(progress);
+    let Ok(bytes) = serde_json::to_vec(&value) else { return; };
+    let tmp = PathBuf::from(format!("{}.writing-{}", path.display(), std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            // На Windows rename не всегда заменяет существующий файл.
+            let _ = fs::remove_file(path);
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+}
+
+fn signal_progress(hwnd: isize, f: impl FnOnce(&mut ProgressState)) {
+    let relay = {
         let mut s = lock();
         f(&mut s.progress);
+        if PROGRESS_RELAY_PATH.get().is_some() { Some(s.progress.clone()) } else { None }
+    };
+    if let Some(progress) = relay { write_progress_relay(&progress); }
+    post(hwnd, WM_APP_PROGRESS);
+}
+
+fn progress_from_relay(value: &serde_json::Value) -> Option<ProgressState> {
+    let op = progress_op_from_code(value.get("op")?.as_u64()?);
+    let percent = value.get("percent").and_then(|v| v.as_u64()).map(|v| v.min(100) as u32);
+    let mut p = ProgressState::default();
+    p.active = true;
+    p.step = value.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    p.total = value.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    p.item = value.get("item").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    p.op = op;
+    p.bytes_done = value.get("bytes_done").and_then(|v| v.as_u64()).unwrap_or(0);
+    p.bytes_total = value.get("bytes_total").and_then(|v| v.as_u64()).unwrap_or(0);
+    p.source = value.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    p.url = value.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    p.percent = percent;
+    p.fraction = value.get("fraction").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0);
+    p.speed_bps = value.get("speed_bps").and_then(|v| v.as_u64()).unwrap_or(0);
+    Some(p)
+}
+
+/// Родитель читает последний полный снимок и обновляет собственный ProgressState.
+fn apply_relay_progress(hwnd: isize, path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else { return; };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return; };
+    let Some(mut incoming) = progress_from_relay(&value) else { return; };
+    {
+        let mut s = lock();
+        if !s.installing { return; }
+        incoming.active = s.progress.active;
+        s.progress = incoming;
     }
     post(hwnd, WM_APP_PROGRESS);
 }
@@ -423,6 +526,14 @@ fn quote_win_arg(s: &str) -> String {
 }
 
 fn run_elevated(path: &Path, args: &[String]) -> Result<u32, String> {
+    run_elevated_inner(path, args, None)
+}
+
+fn run_elevated_with_progress(path: &Path, args: &[String], hwnd: isize, relay_path: &Path) -> Result<u32, String> {
+    run_elevated_inner(path, args, Some((hwnd, relay_path)))
+}
+
+fn run_elevated_inner(path: &Path, args: &[String], progress: Option<(isize, &Path)>) -> Result<u32, String> {
     let verb = wide("runas");
     let file = wide(path.as_os_str().to_string_lossy().as_ref());
     let params_s = args.iter().map(|a| quote_win_arg(a)).collect::<Vec<_>>().join(" ");
@@ -444,11 +555,26 @@ fn run_elevated(path: &Path, args: &[String]) -> Result<u32, String> {
     }
     if info.hProcess.is_null() { return Err("установщик не вернул процесс для ожидания".to_string()); }
     crate::log_line(&format!("ПРОЦЕСС: запущен PID {} для {}", winpid_of(&info), path.display()));
-    let wait = unsafe { WaitForSingleObject(info.hProcess, 20 * 60 * 1000) };
-    if wait == WAIT_TIMEOUT {
-        unsafe { CloseHandle(info.hProcess); }
-        return Err(format!("установщик {} не завершился за 20 минут", path.display()));
+    let started = Instant::now();
+    let limit = Duration::from_secs(20 * 60);
+    let wait;
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= limit {
+            unsafe { CloseHandle(info.hProcess); }
+            return Err(format!("установщик {} не завершился за 20 минут", path.display()));
+        }
+        let slice_ms = if progress.is_some() { 100 } else { (limit - elapsed).as_millis().min(u32::MAX as u128) as u32 };
+        let current = unsafe { WaitForSingleObject(info.hProcess, slice_ms.max(1)) };
+        if let Some((hwnd, relay)) = progress { apply_relay_progress(hwnd, relay); }
+        if current == WAIT_OBJECT_0 { wait = current; break; }
+        if current == WAIT_TIMEOUT { continue; }
+        if current == 0xFFFF_FFFF {
+            unsafe { CloseHandle(info.hProcess); }
+            return Err(format!("не дождаться завершения {} (WaitForSingleObject failed)", path.display()));
+        }
     }
+    if let Some((hwnd, relay)) = progress { apply_relay_progress(hwnd, relay); }
     let mut code: u32 = 0;
     let got = unsafe { GetExitCodeProcess(info.hProcess, &mut code) };
     unsafe { CloseHandle(info.hProcess); }
@@ -538,10 +664,12 @@ fn selected_elevation_reason(base: &Path, selected: &[ProgramCard]) -> Option<St
 /// процесс пишет итог в отдельный файл: stdout у скрытого elevated-процесса
 /// нельзя надёжно прочитать. До остановки служб и замены файлов UAC-запрос
 /// либо возвращает права, либо отменяется без изменений.
-fn run_elevated_install(base: &Path, selected: &[ProgramCard]) -> Result<InstallReport, String> {
+fn run_elevated_install(hwnd: isize, base: &Path, selected: &[ProgramCard]) -> Result<InstallReport, String> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let result_path = std::env::temp_dir().join(format!("SiaSetup-elevated-{}-{stamp}.json", std::process::id()));
+    let progress_path = elevated_progress_path(&result_path.to_string_lossy());
     let _ = fs::remove_file(&result_path);
+    let _ = fs::remove_file(&progress_path);
     let ids: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
     let exe = std::env::current_exe().map_err(|e| format!("не определить путь SiaSetup для повышения прав: {e}"))?;
     let args = vec![
@@ -554,15 +682,17 @@ fn run_elevated_install(base: &Path, selected: &[ProgramCard]) -> Result<Install
         "ПРАВА: обычного токена недостаточно; запрашиваю UAC и перезапускаю SiaSetup с повышенными правами ДО остановки служб и замены файлов; выбор: {}",
         ids.join(", ")
     ));
-    let exit = match run_elevated(&exe, &args) {
+    let exit = match run_elevated_with_progress(&exe, &args, hwnd, &progress_path) {
         Ok(code) => code,
         Err(e) => {
+            let _ = fs::remove_file(&progress_path);
             crate::log_line(&format!("ПРАВА: повышенный процесс не выполнен: {e}"));
             return Err(format!("SiaSetup: повышение прав: {e}"));
         }
     };
     let raw = fs::read_to_string(&result_path).ok();
     let _ = fs::remove_file(&result_path);
+    let _ = fs::remove_file(&progress_path);
     let Some(raw) = raw else {
         return Err(format!("SiaSetup: повышенный процесс завершился с кодом {exit}, но не передал результат установки"));
     };
@@ -937,6 +1067,10 @@ pub fn headless_install(selected: Vec<ProgramCard>, base: &str) -> Result<(u32, 
 pub fn controlled_headless_install(selected: Vec<ProgramCard>, base: &str) -> Result<(u32, u32), String> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let tmp = std::env::temp_dir().join(format!("SiaSetup-elevated-work-{}-{stamp}", std::process::id()));
+    {
+        let mut s = lock();
+        s.progress = ProgressState { active: true, ..Default::default() };
+    }
     let r = install_inner(0, selected, base, &tmp, true).map(|r| (r.installed, r.skipped));
     let _ = fs::remove_dir_all(&tmp);
     r
@@ -966,8 +1100,8 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
     if allow_restart {
         if let Some(reason) = selected_elevation_reason(&base, &effective_selected) {
             crate::log_line(&format!("ПРАВА: требуется повышение: {reason}"));
-            signal_progress(hwnd, |p| { p.item = "Проверка прав администратора…".to_string(); p.percent = None; p.fraction = 0.01; });
-            let mut report = run_elevated_install(&base, &effective_selected)?;
+            signal_progress(hwnd, |p| { p.item = "Проверка прав администратора и зависимостей…".to_string(); p.percent = None; p.fraction = 0.01; p.total = 0; });
+            let mut report = run_elevated_install(hwnd, &base, &effective_selected)?;
             if gui_self_first && report.installed > 0 {
                 let exe = selected.iter().find(|c| c.id == "SiaSetup").map(|c| base.join(c.target_rel()))
                     .ok_or_else(|| "не найден целевой путь SiaSetup.exe для перезапуска".to_string())?;
@@ -1276,4 +1410,57 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
         Some(RelaunchPlan { exe, base: base.to_string_lossy().into_owned(), remaining: remaining_ids, lang: lock().lang })
     } else { None };
     Ok(InstallReport { installed, skipped, relaunch })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_progress_roundtrip_keeps_download_fields() {
+        let original = ProgressState {
+            active: true, step: 2, total: 4, item: "SiaDeskClient".to_string(), op: Op::DownloadingProgram,
+            bytes_done: 12_345_678, bytes_total: 48_000_000, source: "GitHub".to_string(),
+            url: "https://example.test/SiaDeskClient.zip".to_string(), percent: Some(57), fraction: 0.4275,
+            speed_bps: 2_500_000, ..Default::default()
+        };
+        let value = progress_relay_value(&original);
+        let restored = progress_from_relay(&value).expect("разобрать снимок прогресса");
+        assert_eq!(restored.step, original.step);
+        assert_eq!(restored.total, original.total);
+        assert_eq!(restored.item, original.item);
+        assert_eq!(progress_op_code(&restored.op), progress_op_code(&original.op));
+        assert_eq!(restored.bytes_done, original.bytes_done);
+        assert_eq!(restored.bytes_total, original.bytes_total);
+        assert_eq!(restored.source, original.source);
+        assert_eq!(restored.url, original.url);
+        assert_eq!(restored.percent, original.percent);
+        assert!((restored.fraction - original.fraction).abs() < 1e-9);
+        assert_eq!(restored.speed_bps, original.speed_bps);
+    }
+
+    #[test]
+    fn elevated_progress_file_is_written_beside_result() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("SiaSetup-relay-test-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let result = dir.join("elevated-result.json");
+        let path = elevated_progress_path(&result.to_string_lossy());
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), "elevated-result.json.progress");
+        set_elevated_progress_path(path.clone());
+        let p = ProgressState {
+            active: true, step: 1, total: 2, item: "SiaDeskService".to_string(), op: Op::DownloadingProgram,
+            bytes_done: 1_048_576, bytes_total: 8_388_608, source: "GitHub".to_string(),
+            url: "https://example.test/service.zip".to_string(), percent: Some(12), fraction: 0.09,
+            speed_bps: 1_500_000, ..Default::default()
+        };
+        write_progress_relay(&p);
+        let text = fs::read_to_string(&path).expect("родитель должен увидеть файл прогресса");
+        let restored = progress_from_relay(&serde_json::from_str(&text).unwrap()).unwrap();
+        assert_eq!(restored.item, "SiaDeskService");
+        assert_eq!(restored.percent, Some(12));
+        assert_eq!(restored.speed_bps, 1_500_000);
+        assert_eq!(progress_op_code(&restored.op), progress_op_code(&Op::DownloadingProgram));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
