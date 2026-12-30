@@ -51,6 +51,7 @@ pub struct AppState {
     pub default_dir: String,
     pub lang: Lang,
     pub live: BTreeMap<String, LiveRelease>,
+    pub checked: Vec<bool>,
     pub catalog_loading: bool,
     pub catalog_error: Option<String>,
     pub installing: bool,
@@ -60,7 +61,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(manifest: Manifest, default_dir: String) -> Self {
-        Self { manifest, default_dir, lang: Lang::Ru, live: BTreeMap::new(), catalog_loading: true,
+        let checked = manifest.programs.iter().map(|p| p.recommended).collect();
+        Self { manifest, default_dir, checked, lang: Lang::Ru, live: BTreeMap::new(), catalog_loading: true,
                catalog_error: None, installing: false, progress: ProgressState::default(), outcome: Outcome::None }
     }
 

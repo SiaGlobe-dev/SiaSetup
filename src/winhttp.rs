@@ -11,9 +11,47 @@ fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Человекочитаемая расшифровка кодов WinHTTP/Windows для журнала и окна.
+pub fn describe_code(code: u32) -> &'static str {
+    match code {
+        12002 => "истекло время ожидания WinHTTP",
+        12007 => "не удалось разрешить имя сервера (DNS)",
+        12029 => "не удалось подключиться к серверу",
+        12030 => "соединение с сервером прервано",
+        12031 => "сервер сбросил соединение",
+        12037 => "срок действия сертификата сервера недействителен",
+        12038 => "имя сервера не совпадает с сертификатом",
+        12044 => "сервер требует клиентский сертификат",
+        12045 => "недействительный удостоверяющий центр сертификата",
+        12057 => "не удалось проверить отзыв сертификата",
+        12175 => "ошибка защищённого соединения TLS (сертификат или согласование протокола)",
+        12179 => "сертификат сервера выдан не для этой цели",
+        12005 => "некорректный URL",
+        12006 => "неподдерживаемая схема URL",
+        12150 => "заголовок HTTP не найден",
+        12152 => "сервер вернул недопустимый ответ HTTP",
+        12156 => "не удалось перенаправить запрос",
+        _ => "системная ошибка Windows/WinHTTP",
+    }
+}
+
 fn last_err(what: &str) -> String {
-    let e = std::io::Error::last_os_error();
-    format!("{what}: {e}")
+    let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    error_text(what, code)
+}
+
+fn error_text(what: &str, code: u32) -> String {
+    format!("{what}: WinHTTP/Windows {code} — {}", describe_code(code))
+}
+
+fn offline_variant(url: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("https://siaplc.ru/") { return Some(format!("http://siaplc.ru/{rest}")); }
+    if let Some(rest) = url.strip_prefix("https://store.siaplc.ru/") { return Some(format!("http://store.siaplc.ru/{rest}")); }
+    None
+}
+
+fn looks_like_tls_failure(message: &str) -> bool {
+    ["12037", "12038", "12044", "12045", "12057", "12175", "12179"].iter().any(|c| message.contains(&format!(" {c} ")))
 }
 
 struct Response {
@@ -31,9 +69,14 @@ impl Drop for Response {
     }
 }
 
-fn open(url: &str) -> Result<Response, String> {
-    if !url.starts_with("https://") { return Err(format!("разрешён только HTTPS: {url}")); }
-    let rest = &url[8..];
+fn open(url: &str, allow_official_http_fallback: bool) -> Result<Response, String> {
+    let secure = url.starts_with("https://");
+    if !secure {
+        if !allow_official_http_fallback || offline_variant(&format!("https://{}", &url[7..])).as_deref() != Some(url) {
+            return Err(format!("запрещён небезопасный адрес (HTTP разрешён только как резерв официального siaplc.ru): {url}"));
+        }
+    }
+    let rest = if secure { &url[8..] } else { &url[7..] };
     let (authority, path0) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -41,7 +84,7 @@ fn open(url: &str) -> Result<Response, String> {
     if authority.is_empty() || authority.contains('@') { return Err("некорректный адрес".to_string()); }
     let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
         (h, p.parse::<u16>().map_err(|_| "некорректный порт в адресе".to_string())?)
-    } else { (authority, 443u16) };
+    } else { (authority, if secure { 443u16 } else { 80u16 }) };
     if host.is_empty() { return Err("пустой хост в адресе".to_string()); }
     let path = if path0.is_empty() { "/".to_string() } else { path0.to_string() };
     unsafe {
@@ -49,12 +92,24 @@ fn open(url: &str) -> Result<Response, String> {
         let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
         if session.is_null() { return Err(last_err("WinHttpOpen")); }
         WinHttpSetTimeouts(session, 15000, 15000, 30000, 60000);
+        let mut protocols: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        if WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32) == 0 {
+            let c1 = windows_sys::Win32::Foundation::GetLastError();
+            crate::log_line(&format!("WinHTTP: TLS 1.2|1.3 не принят системой ({c1} — {}); пробую TLS 1.2", describe_code(c1)));
+            protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            if WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols as *const u32 as *const c_void, std::mem::size_of::<u32>() as u32) == 0 {
+                let c2 = windows_sys::Win32::Foundation::GetLastError();
+                WinHttpCloseHandle(session);
+                return Err(error_text("WinHttpSetOption(WINHTTP_OPTION_SECURE_PROTOCOLS) TLS 1.2", c2));
+            }
+        }
+        if secure { crate::log_line(&format!("WinHTTP: {}://{}{} · TLS 1.2|1.3 · системный корневой магазин · SNI={host}", if secure {"https"} else {"http"}, authority, path0)); }
         let hostw = wide(host);
         let connection = WinHttpConnect(session, hostw.as_ptr(), port, 0);
         if connection.is_null() { WinHttpCloseHandle(session); return Err(last_err("WinHttpConnect")); }
         let get = wide("GET");
         let pathw = wide(&path);
-        let request = WinHttpOpenRequest(connection, get.as_ptr(), pathw.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
+        let request = WinHttpOpenRequest(connection, get.as_ptr(), pathw.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if secure { WINHTTP_FLAG_SECURE } else { 0 });
         if request.is_null() {
             WinHttpCloseHandle(connection); WinHttpCloseHandle(session);
             return Err(last_err("WinHttpOpenRequest"));
@@ -92,8 +147,26 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// HTTPS — основной путь. Только при сбое TLS и только для официального siaplc.ru
+/// разрешён резервный HTTP-запрос; целостность архивов после него всё равно
+/// проверяется по SHA-256 из вшитого манифеста или живого Store-каталога.
+fn open_with_fallback(url: &str) -> Result<Response, String> {
+    match open(url, false) {
+        Ok(r) => Ok(r),
+        Err(primary) => {
+            if looks_like_tls_failure(&primary) {
+                if let Some(http) = offline_variant(url) {
+                    crate::log_line(&format!("WinHTTP: основной HTTPS не установлен ({primary}); пробую официальный резерв {http}"));
+                    return open(&http, true).map_err(|e| format!("{primary}; резерв {http}: {e}"));
+                }
+            }
+            Err(primary)
+        }
+    }
+}
+
 pub fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let r = open(url)?;
+    let r = open_with_fallback(url)?;
     let mut out = Vec::new();
     read_loop(|chunk| {
         if out.len() + chunk.len() > max { return Err(format!("ответ превысил лимит {max} байт")); }
@@ -105,7 +178,7 @@ pub fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
 
 /// Скачать файл, считая SHA-256 по фактически записанным байтам. Возвращает hex.
 pub fn download_file(url: &str, path: &Path, expected_size: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<String, String> {
-    let r = open(url)?;
+    let r = open_with_fallback(url)?;
     let mut file = File::create(path).map_err(|e| format!("не создать временный файл {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut done: u64 = 0;

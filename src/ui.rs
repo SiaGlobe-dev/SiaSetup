@@ -28,6 +28,7 @@ const ID_BTN_INSTALL: i32 = 107;
 const ID_STATUS: i32 = 108;
 const ID_PROGRESS: i32 = 109;
 const ID_LANG: i32 = 110;
+const ID_BTN_RETRY: i32 = 111;
 
 const IDC_EDIT_MSG: u32 = 0x0143;
 const IDC_SET_MSG: u32 = 0x014E;
@@ -39,6 +40,12 @@ static CAPTURE_DONE: AtomicBool = AtomicBool::new(false);
 static UI_TEST: OnceLock<(String, Vec<String>)> = OnceLock::new();
 static TEST_STARTED: AtomicBool = AtomicBool::new(false);
 const WM_APP_CAPTURE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 4;
+const WM_APP_CAPTURE_DONE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 5;
+
+#[link(name = "user32")]
+extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+}
 
 pub fn schedule_capture(path: String, delay_ms: u32) {
     let _ = CAPTURE_PATH.set(path);
@@ -54,6 +61,7 @@ struct Gdi {
     bg: isize,
     white: isize,
     checks: isize,
+    check_size: i32,
 }
 static GDI: OnceLock<Gdi> = OnceLock::new();
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
@@ -136,7 +144,7 @@ fn init_gdi(hwnd: HWND) -> Result<(), String> {
             if f.is_null() { Err("CreateFontW вернул NULL".to_string()) } else { Ok(f as isize) }
         };
         let checks = make_state_checks(dpi)?;
-        let g = Gdi { title: mk(29, 700)?, body: mk(18, 400)?, bold: mk(19, 700)?, bg: CreateSolidBrush(bg_cream()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks };
+        let g = Gdi { title: mk(29, 700)?, body: mk(18, 400)?, bold: mk(19, 700)?, bg: CreateSolidBrush(bg_cream()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks, check_size: ((24.0 * dpi as f32 / 96.0).round() as i32).max(24) };
         if g.bg == 0 || g.white == 0 { return Err("не создать кисти GDI".to_string()); }
         let _ = GDI.set(g);
     }
@@ -171,8 +179,8 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = create_child(hwnd, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, ID_LANG, g.body, w - px(196), px(22), px(166), px(300))?;
     let list = create_child(hwnd, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE, ID_LIST, g.body, px(24), px(92), w - px(48), px(410))?;
     unsafe {
-        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER) as LPARAM);
-        SendMessageW(list, LVM_SETIMAGELIST, LVSIL_STATE as usize, g.checks as LPARAM);
+        // Чекбоксы рисует сама программа в NM_CUSTOMDRAW: так они крупные и строго по верхнему краю строки.
+        SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM);
         // Высота строки — два ряда текста. Маленький пустой список изображений задаёт её штатно для report-view.
         let row_metrics = ImageList_Create(1, px(58), ILC_COLOR32, 1, 1);
         SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, row_metrics as LPARAM);
@@ -191,7 +199,7 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         set_subitem(list, row as i32, 2, &p.stack);
         set_subitem(list, row as i32, 3, &p.snapshot.version);
         set_subitem(list, row as i32, 4, &lang::maturity(lang_now, &p.maturity));
-        if p.recommended { set_checked(list, row as i32, true); }
+        let _ = p.recommended;
     }
     let _ = create_child(hwnd, "STATIC", tr.folder, WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32, 0, ID_PATH_LABEL, g.body, px(24), px(538), px(178), px(28))?;
     let edit = create_child(hwnd, "EDIT", &default_dir, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | 0x0080, 0, ID_EDIT_PATH, g.body, px(206), px(532), w - px(430), px(34))?;
@@ -199,6 +207,8 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = create_child(hwnd, "BUTTON", tr.change, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CHANGE, g.body, w - px(214), px(532), px(190), px(34))?;
     let _ = create_child(hwnd, "BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ID_BTN_INSTALL, g.bold, px(24), px(590), px(280), px(46))?;
     let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32, 0, ID_STATUS, g.body, px(322), px(586), w - px(346), px(56))?;
+    let retry = create_child(hwnd, "BUTTON", tr.retry, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_RETRY, g.body, w - px(200), px(590), px(174), px(38))?;
+    unsafe { ShowWindow(retry, SW_HIDE); }
     let progress = create_child(hwnd, "msctls_progress32", "", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, ID_PROGRESS, g.body, px(24), px(651), w - px(48), px(24))?;
     unsafe {
         let none = wide("");
@@ -223,20 +233,15 @@ fn set_subitem(list: HWND, row: i32, col: i32, text: &str) {
     unsafe { SendMessageW(list, LVM_SETITEMTEXTW, row as usize, &mut it as *mut _ as LPARAM); }
 }
 
-fn set_checked(list: HWND, row: i32, yes: bool) {
-    let mut it = LVITEMW { stateMask: LVIS_STATEIMAGEMASK, state: (if yes { 2 } else { 1 }) << 12, ..Default::default() };
-    unsafe { SendMessageW(list, LVM_SETITEMSTATE, row as usize, &mut it as *mut _ as LPARAM); }
-}
-
-fn is_checked(list: HWND, row: i32) -> bool {
-    let state = unsafe { SendMessageW(list, LVM_GETITEMSTATE, row as usize, LVIS_STATEIMAGEMASK as LPARAM) } as u32;
-    ((state >> 12) & 0xF) == 2
+fn set_checked(_list: HWND, row: i32, yes: bool) {
+    let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = s.checked.get_mut(row as usize) { *v = yes; }
 }
 
 fn checked_rows(hwnd: HWND) -> Vec<usize> {
-    let list = ctrl(hwnd, ID_LIST);
-    let n = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.manifest.programs.len() };
-    (0..n).filter(|i| is_checked(list, *i as i32)).collect()
+    let _ = hwnd;
+    let rows: Vec<usize> = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.checked.iter().enumerate().filter_map(|(i, v)| if *v { Some(i) } else { None }).collect() };
+    rows
 }
 
 fn layout(hwnd: HWND) -> Result<(), String> {
@@ -253,8 +258,10 @@ fn layout(hwnd: HWND) -> Result<(), String> {
         MoveWindow(ctrl(hwnd, ID_BTN_CHANGE), w - m - px(196), folder_y, px(196), px(34), 1);
         let button_y = folder_y + px(34) + px(18);
         MoveWindow(ctrl(hwnd, ID_BTN_INSTALL), m, button_y, px(280), px(46), 1);
-        MoveWindow(ctrl(hwnd, ID_STATUS), m + px(296), button_y - px(4), w - m - px(296) - m + px(4), px(56), 1);
-        MoveWindow(ctrl(hwnd, ID_PROGRESS), m, button_y + px(60), w - 2 * m, px(24), 1);
+        let retry_x = w - m - px(174);
+        MoveWindow(ctrl(hwnd, ID_BTN_RETRY), retry_x, button_y + px(2), px(174), px(38), 1);
+        MoveWindow(ctrl(hwnd, ID_STATUS), m + px(296), button_y - px(4), retry_x - px(12) - (m + px(296)), px(66), 1);
+        MoveWindow(ctrl(hwnd, ID_PROGRESS), m, button_y + px(74), w - 2 * m, px(24), 1);
     }
     Ok(())
 }
@@ -311,9 +318,9 @@ thread_local! { static MAIN_HWND: Cell<isize> = const { Cell::new(0) }; }
 
 fn refresh_ui(hwnd: HWND, update_texts: bool) {
     MAIN_HWND.with(|m| m.set(hwnd as isize));
-    let (installing, ready, lang_now, overall, programs, live) = {
+    let (installing, ready, lang_now, overall, programs, live, show_retry) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
-        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone())
+        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading)
     };
     let tr = lang::t(lang_now);
     let selected = checked_rows(hwnd).len();
@@ -323,9 +330,14 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         EnableWindow(ctrl(hwnd, ID_LIST), (!installing) as i32);
         EnableWindow(ctrl(hwnd, ID_EDIT_PATH), (!installing) as i32);
         EnableWindow(ctrl(hwnd, ID_BTN_CHANGE), (!installing) as i32);
+        let retry = ctrl(hwnd, ID_BTN_RETRY);
+        set_text(retry, tr.retry);
+        ShowWindow(retry, if show_retry { SW_SHOW } else { SW_HIDE });
+        EnableWindow(retry, show_retry as i32);
         EnableWindow(btn, (ready && !installing) as i32);
         SendMessageW(ctrl(hwnd, ID_PROGRESS), PBM_SETPOS, (overall * 10) as usize, 0);
         InvalidateRect(btn, std::ptr::null(), 1);
+        InvalidateRect(ctrl(hwnd, ID_LIST), std::ptr::null(), 0);
     }
     let status = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
@@ -385,6 +397,19 @@ fn on_language_change(hwnd: HWND) {
     refresh_language_texts(hwnd, new_lang);
 }
 
+fn retry_catalog(hwnd: HWND) {
+    crate::log_line("ПОЛЬЗОВАТЕЛЬ: нажата кнопка «Повторить» — повторный запрос живого каталога Sia Store");
+    {
+        let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        s.catalog_loading = true;
+        s.catalog_error = None;
+        s.live.clear();
+        s.outcome = Outcome::None;
+    }
+    refresh_ui(hwnd, false);
+    worker::start_catalog(hwnd as isize);
+}
+
 fn browse_folder(hwnd: HWND) -> Option<String> {
     let lang_now = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.lang };
     let title = wide(lang::t(lang_now).browse_title);
@@ -422,6 +447,64 @@ fn draw_owner_button(d: *mut DRAWITEMSTRUCT) {
     }
 }
 
+/// Полная отрисовка строки ListView: всё содержимое прижато к верхнему краю,
+/// чекбокс крупный и рисуется своим состоянием, снизу — тонкий разделитель #E5DDD3.
+fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
+    unsafe {
+        let stage = (*cd).nmcd.dwDrawStage;
+        if stage == CDDS_PREPAINT { return CDRF_NOTIFYITEMDRAW as LRESULT; }
+        if stage & CDDS_ITEMPREPAINT == 0 || stage & CDDS_SUBITEM != 0 { return CDRF_DODEFAULT as LRESULT; }
+        let row = (*cd).nmcd.dwItemSpec as i32;
+        let list = ctrl(hwnd, ID_LIST);
+        let mut rr: RECT = std::mem::zeroed();
+        rr.left = 0;
+        SendMessageW(list, LVM_GETITEMRECT, row as usize, &mut rr as *mut RECT as LPARAM);
+        if rr.right <= rr.left || rr.bottom <= rr.top { return CDRF_DODEFAULT as LRESULT; }
+        let (p_name, p_summary, p_stack, p_version, p_maturity, checked) = {
+            let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(p) = s.manifest.programs.get(row as usize) else { return CDRF_DODEFAULT as LRESULT; };
+            let ver = s.live.get(&p.id).map(|l| l.version.clone()).unwrap_or_else(|| p.snapshot.version.clone());
+            (p.id.clone(), lang::summary(s.lang, &p.id, &p.summary), p.stack.clone(), ver, lang::maturity(s.lang, &p.maturity), s.checked.get(row as usize).copied().unwrap_or(false))
+        };
+        let hdc = (*cd).nmcd.hdc;
+        let g = gdi();
+        FillRect(hdc, &rr, g.white as HBRUSH);
+        let mut widths: [i32; 5] = [0; 5];
+        for i in 0..5 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
+        let top = rr.top + px(5);
+        let old_font = SelectObject(hdc, g.body as HGDIOBJ);
+        SetBkMode(hdc, 1);
+        SetTextColor(hdc, text_dark());
+        let mut x = rr.left;
+        for (col, width) in widths.iter().enumerate() {
+            if *width <= 0 { x += *width; continue; }
+            let (text, left, wrap) = match col {
+                0 => (p_name.as_str(), x + px(8) + g.check_size + px(8), false),
+                1 => (p_summary.as_str(), x + px(8), true),
+                2 => (p_stack.as_str(), x + px(8), false),
+                3 => (p_version.as_str(), x + px(8), false),
+                _ => (p_maturity.as_str(), x + px(8), false),
+            };
+            let mut rc = RECT { left, top, right: x + *width - px(6), bottom: rr.bottom - px(4) };
+            if rc.right > rc.left {
+                let mut wt = wide(text);
+                let flags = if wrap { 0x10 | 0x2000 | 0x800 } else { 0x20 | 0x800 };
+                DrawTextW(hdc, wt.as_mut_ptr(), -1, &mut rc, flags);
+            }
+            if col == 0 {
+                ImageList_Draw(g.checks, if checked { 1 } else { 0 }, hdc, x + px(8), top, ILD_TRANSPARENT);
+            }
+            x += *width;
+        }
+        SelectObject(hdc, old_font);
+        let line = CreateSolidBrush(rgb(229, 221, 211));
+        let sep = RECT { left: rr.left, top: rr.bottom - px(1).max(1), right: rr.right, bottom: rr.bottom };
+        FillRect(hdc, &sep, line);
+        DeleteObject(line as HGDIOBJ);
+        CDRF_SKIPDEFAULT as LRESULT
+    }
+}
+
 fn start_install(hwnd: HWND) {
     let rows = checked_rows(hwnd);
     let lang_now = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.lang };
@@ -445,32 +528,44 @@ fn start_install(hwnd: HWND) {
 
 fn capture_to_bmp(hwnd: HWND, path: &str) -> Result<(), String> {
     unsafe {
-        let mut rc: RECT = std::mem::zeroed();
-        let dwm = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut rc as *mut RECT as *mut c_void, std::mem::size_of::<RECT>() as u32);
-        if dwm < 0 && GetWindowRect(hwnd, &mut rc) == 0 { return Err("GetWindowRect".to_string()); }
-        let w = rc.right - rc.left; let h = rc.bottom - rc.top;
-        if w <= 0 || h <= 0 { return Err("пустой размер окна".to_string()); }
-        // Снимок делает сама программа: читаем пиксели только своей видимой области окна.
-        let src = GetDC(std::ptr::null_mut());
+        let mut full: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut full) == 0 { return Err("GetWindowRect".to_string()); }
+        let mut vis: RECT = full;
+        let dwm = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut vis as *mut RECT as *mut c_void, std::mem::size_of::<RECT>() as u32);
+        if dwm < 0 { vis = full; }
+        let (fw, fh) = (full.right - full.left, full.bottom - full.top);
+        let (dx, dy) = (vis.left - full.left, vis.top - full.top);
+        let (w, h) = (vis.right - vis.left, vis.bottom - vis.top);
+        if fw <= 0 || fh <= 0 || w <= 0 || h <= 0 || dx < 0 || dy < 0 || dx + w > fw || dy + h > fh { return Err("некорректные границы окна".to_string()); }
+        // Снимок делает сама программа через PrintWindow (только своё окно, без чужих окон и экрана).
+        let src = GetDC(hwnd);
         if src.is_null() { return Err("GetDC".to_string()); }
         let mem = CreateCompatibleDC(src);
-        let bmp = CreateCompatibleBitmap(src, w, h);
+        let bmp = CreateCompatibleBitmap(src, fw, fh);
         if mem.is_null() || bmp.is_null() { ReleaseDC(hwnd, src); return Err("не создать bitmap".to_string()); }
         let old = SelectObject(mem, bmp as HGDIOBJ);
-        let ok = BitBlt(mem, 0, 0, w, h, src, rc.left, rc.top, 0x00CC0020);
+        let ok = PrintWindow(hwnd, mem, 2);
         SelectObject(mem, old);
-        if ok == 0 { DeleteObject(bmp as HGDIOBJ); DeleteDC(mem); ReleaseDC(std::ptr::null_mut(), src); return Err("BitBlt не сработал".to_string()); }
+        if ok == 0 { DeleteObject(bmp as HGDIOBJ); DeleteDC(mem); ReleaseDC(hwnd, src); return Err("PrintWindow не сработал".to_string()); }
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = w;
-        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biWidth = fw;
+        bmi.bmiHeader.biHeight = -fh;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = 0;
-        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-        let got = GetDIBits(mem, bmp, 0, h as u32, pixels.as_mut_ptr() as *mut c_void, &mut bmi, 0);
-        DeleteObject(bmp as HGDIOBJ); DeleteDC(mem); ReleaseDC(std::ptr::null_mut(), src);
+        let mut pixels = vec![0u8; (fw as usize) * (fh as usize) * 4];
+        let got = GetDIBits(mem, bmp, 0, fh as u32, pixels.as_mut_ptr() as *mut c_void, &mut bmi, 0);
+        DeleteObject(bmp as HGDIOBJ); DeleteDC(mem); ReleaseDC(hwnd, src);
         if got == 0 { return Err("GetDIBits".to_string()); }
+        // PrintWindow отдаёт теневое поле DWM; в кадр берём ровно видимую рамку окна.
+        let mut cropped = vec![0u8; (w as usize) * (h as usize) * 4];
+        for row in 0..h as usize {
+            let src_start = ((dy as usize + row) * fw as usize + dx as usize) * 4;
+            let dst_start = row * w as usize * 4;
+            cropped[dst_start..dst_start + w as usize * 4].copy_from_slice(&pixels[src_start..src_start + w as usize * 4]);
+        }
+        let pixels = cropped;
         let mut out = Vec::with_capacity(54 + pixels.len());
         out.extend_from_slice(b"BM");
         out.extend_from_slice(&((54u32 + pixels.len() as u32).to_le_bytes()));
@@ -571,52 +666,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if let Some(path) = browse_folder(hwnd) { set_text(ctrl(hwnd, ID_EDIT_PATH), &path); }
                 0
             } else if id == ID_BTN_INSTALL && code == BN_CLICKED { start_install(hwnd); 0 }
+            else if id == ID_BTN_RETRY && code == BN_CLICKED { retry_catalog(hwnd); 0 }
             else if id == ID_LANG && code == CBN_SELCHANGE { on_language_change(hwnd); 0 }
             else { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_NOTIFY => {
             let hdr = lparam as *const NMHDR;
-            if wparam as i32 == ID_LIST && !hdr.is_null() && (*hdr).code == NM_CUSTOMDRAW {
-                let cd = lparam as *const NMLVCUSTOMDRAW;
-                let stage = (*cd).nmcd.dwDrawStage;
-                if stage == CDDS_PREPAINT {
-                    return CDRF_NOTIFYITEMDRAW as LRESULT;
+            if wparam as i32 == ID_LIST && !hdr.is_null() {
+                if (*hdr).code == NM_CUSTOMDRAW {
+                    return draw_list_row(hwnd, lparam as *const NMLVCUSTOMDRAW);
                 }
-                if stage & CDDS_ITEMPREPAINT != 0 {
-                    if stage & CDDS_SUBITEM == 0 {
-                        return CDRF_NOTIFYSUBITEMDRAW as LRESULT;
-                    }
-                    if (*cd).iSubItem == 1 {
-                        let row = (*cd).nmcd.dwItemSpec as i32;
-                        let list = ctrl(hwnd, ID_LIST);
-                        let mut rr: RECT = unsafe { std::mem::zeroed() };
-                        rr.left = 0;
-                        unsafe { SendMessageW(list, LVM_GETITEMRECT, row as usize, &mut rr as *mut RECT as LPARAM); }
-                        let w0 = unsafe { SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0) } as i32;
-                        let w1 = unsafe { SendMessageW(list, LVM_GETCOLUMNWIDTH, 1, 0) } as i32;
-                        let mut rc = RECT { left: rr.left + w0, top: rr.top, right: rr.left + w0 + w1, bottom: rr.bottom };
-                        let text = {
-                            let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
-                            let Some(p) = s.manifest.programs.get(row as usize) else { return CDRF_DODEFAULT as LRESULT; };
-                            lang::summary(s.lang, &p.id, &p.summary)
-                        };
-                        rc.left += px(6); rc.right -= px(6); rc.top += px(2); rc.bottom -= px(2);
-                        let mut wt = wide(&text);
-                        unsafe {
-                            let hdc = (*cd).nmcd.hdc;
-                            let old = SelectObject(hdc, gdi().body as HGDIOBJ);
-                            SetBkMode(hdc, 1);
-                            let selected = ((*cd).nmcd.uItemState & 2) != 0;
-                            SetTextColor(hdc, if selected { rgb(255,255,255) } else { text_dark() });
-                            // DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL — ровно две строки, без выдуманного сокращения.
-                            DrawTextW(hdc, wt.as_mut_ptr(), -1, &mut rc, 0x800 | 0x10 | 0x2000);
-                            SelectObject(hdc, old);
+                if (*hdr).code == NM_CLICK {
+                    let nm = lparam as *const NMITEMACTIVATE;
+                    let row = (*nm).iItem;
+                    if row >= 0 {
+                        let installed = crate::shared().lock().unwrap_or_else(|e| e.into_inner()).installing;
+                        if !installed {
+                            {
+                                let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(v) = s.checked.get_mut(row as usize) { *v = !*v; }
+                            }
+                            unsafe { InvalidateRect(ctrl(hwnd, ID_LIST), std::ptr::null(), 0); }
+                            refresh_ui(hwnd, false);
                         }
-                        return CDRF_SKIPDEFAULT as LRESULT;
                     }
-                    return CDRF_DODEFAULT as LRESULT;
+                    return 0;
                 }
-                return CDRF_DODEFAULT as LRESULT;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -656,9 +731,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         m if m == WM_APP_CAPTURE => {
             crate::log_line("WM_APP_CAPTURE: старт");
             if let Some(path) = CAPTURE_PATH.get() {
-                if let Err(e) = capture_to_bmp(hwnd, path) { let _ = fs::write(format!("{path}.err.txt"), e); }
+                let h = hwnd as isize; let path = path.clone();
+                // PrintWindow шлёт окну WM_PRINT — вызываем из отдельного потока, чтобы UI-поток мог его обработать.
+                std::thread::spawn(move || {
+                    if let Err(e) = capture_to_bmp(h as HWND, &path) {
+                        crate::log_line(&format!("СНИМОК: ошибка — {e}"));
+                        let _ = fs::write(format!("{path}.err.txt"), e);
+                    } else { crate::log_line(&format!("СНИМОК: записан {path}")); }
+                    unsafe { PostMessageW(h as HWND, WM_APP_CAPTURE_DONE, 0, 0); }
+                });
             }
-            crate::log_line("WM_APP_CAPTURE: снимок записан");
+            0
+        }
+        m if m == WM_APP_CAPTURE_DONE => {
             CAPTURE_DONE.store(true, Ordering::Relaxed);
             let busy = crate::shared().lock().unwrap_or_else(|e| e.into_inner()).installing;
             if !busy { DestroyWindow(hwnd); }
