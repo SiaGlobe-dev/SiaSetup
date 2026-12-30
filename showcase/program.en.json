@@ -1,0 +1,31 @@
+{
+  "schema": "sia.showcase/1",
+  "id": "SiaSetup",
+  "lang": "en",
+  "title": "SiaSetup — standalone mini-installer for SiaGlobe programs",
+  "summary": "A lightweight native Rust/Win32 installer for SiaGlobe. It shows current versions from Sia Store, lets you choose programs and installs them with the required dependencies — even on a clean Windows PC without .NET.",
+  "description": [
+    {
+      "title": "What it is",
+      "text": "SiaSetup runs on a clean Windows installation without .NET or third-party DLLs. One window contains a table of the pilot SiaPLC suite: purpose, stack, current version from the live Sia Store catalogue and maturity status. Large checkboxes select rows; the default base folder is the one where the user put SiaSetup.exe and can be changed beside it."
+    },
+    {
+      "title": "What happens after Install",
+      "text": "The installer checks which dependencies are needed by the selected programs and installs only the missing ones: .NET Desktop Runtime 8 or 10 and WebView2 Runtime. Each program is downloaded directly from Sia Store to a temporary file, its size and SHA-256 are verified against the live catalogue, and the ZIP is safely extracted into its own program-name subfolder."
+    },
+    {
+      "title": "Honest progress",
+      "text": "The native progress bar and status line show the step number, current program or component, operation, megabytes received and percentage. SiaSetup never invents an internal percentage when an external dependency installer does not report one. Errors stop the indicator and show a reason; rerunning does not overwrite already current installations."
+    }
+  ],
+  "features": [
+    {"title": "Live Sia Store", "text": "Versions, links, sizes and SHA-256 come from https://siaplc.ru/programs.json at startup; installation is locked without the live catalogue."},
+    {"title": "Pilot SiaPLC five", "text": "SiaPLC-FBD-Mini, HMI-Mini, Flasher, Atlas and AiStudio in one table; the bundle is declared in build.json and embedded by SiaPublish."},
+    {"title": "Only required dependencies", "text": ".NET Desktop Runtime 8, .NET Desktop Runtime 10 and WebView2 Runtime are installed only when a selected program requires them."},
+    {"title": "Integrity check", "text": "Archive size and SHA-256 are checked before extraction; ZIP is read by a small built-in decoder with path validation and CRC-32."},
+    {"title": "Native Win32, three languages", "text": "One compact Rust exe using WinHTTP and comctl32, without .NET or packers. UI switches between RU, EN and 中文."}
+  ],
+  "themes": [
+    {"id": "luma-1", "title": "LUMA-1", "preview": "preview-luma-1.webp", "screen": "screen-luma-1.png"}
+  ]
+}

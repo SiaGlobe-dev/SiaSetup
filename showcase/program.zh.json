@@ -1,0 +1,31 @@
+{
+  "schema": "sia.showcase/1",
+  "id": "SiaSetup",
+  "lang": "zh",
+  "title": "SiaSetup — SiaGlobe 程序独立迷你安装器",
+  "summary": "使用 Rust/Win32 编写的轻量原生 SiaGlobe 安装器。它显示 Sia Store 中的最新版本，让您选择程序，并连同所需依赖一起安装——即使干净的 Windows 尚未安装 .NET。",
+  "description": [
+    {
+      "title": "这是什么",
+      "text": "SiaSetup 可在没有 .NET 和第三方 DLL 的干净 Windows 上运行。窗口中用表格列出 SiaPLC 试点套件：用途、技术栈、来自实时 Sia Store 目录的当前版本和成熟度。大号复选框用于选择；默认基础文件夹就是用户放置 SiaSetup.exe 的文件夹，可在旁边更改。"
+    },
+    {
+      "title": "点击安装后",
+      "text": "安装器只检查和安装所选程序需要的缺失依赖：.NET Desktop Runtime 8 或 10 与 WebView2 Runtime。然后每个程序直接从 Sia Store 下载到临时文件，核对大小和 SHA-256，并将 ZIP 安全解压到以程序名为名的独立子文件夹。"
+    },
+    {
+      "title": "诚实的进度",
+      "text": "原生进度条和状态行显示步骤编号、当前程序或组件、操作、已接收兆字节和百分比。外部依赖安装器不报告内部百分比时，SiaSetup 不会编造数字。错误会停止指示器并说明原因；再次运行不会覆盖已经是最新版的安装。"
+    }
+  ],
+  "features": [
+    {"title": "实时 Sia Store", "text": "启动时从 https://siaplc.ru/programs.json 获取版本、链接、大小和 SHA-256；实时目录不可用时锁定安装。"},
+    {"title": "SiaPLC 试点五款", "text": "SiaPLC-FBD-Mini、HMI-Mini、Flasher、Atlas 和 AiStudio 同表展示；套件清单在 build.json 中声明并由 SiaPublish 嵌入。"},
+    {"title": "只安装所需依赖", "text": ".NET Desktop Runtime 8、.NET Desktop Runtime 10 和 WebView2 Runtime 仅为所选程序安装。"},
+    {"title": "完整性校验", "text": "解压前核对归档的大小和 SHA-256；内置小型解码器验证路径与 CRC-32。"},
+    {"title": "原生 Win32，三种语言", "text": "单个紧凑 Rust exe，使用 WinHTTP 和 comctl32，不含 .NET 或打包器；界面支持 RU、EN、中文。"}
+  ],
+  "themes": [
+    {"id": "luma-1", "title": "LUMA-1", "preview": "preview-luma-1.webp", "screen": "screen-luma-1.png"}
+  ]
+}

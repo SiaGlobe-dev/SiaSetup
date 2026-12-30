@@ -1,0 +1,19 @@
+# Локальная сборка и служебные файлы машины
+target/
+publish/
+publish-debug/
+temp/
+.vs/
+*.user
+*.suo
+*.log
+*.pdb
+*.lnk
+build.json
+HANDOFF.md
+**/HANDOFF.md
+docs/
+**/docs/
+*.zip
+*.exe
+*.dll
