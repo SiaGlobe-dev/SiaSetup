@@ -176,8 +176,12 @@ fn parse_github_api_release(id: &str, repo: &str, bytes: &[u8]) -> Result<GitHub
     }
     let page_url = root.get("html_url").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let assets = root.get("assets").and_then(|x| x.as_array()).ok_or("у релиза GitHub нет assets")?;
-    let zip = assets.iter().find(|a| a.get("name").and_then(|x| x.as_str()).map(|n| n.to_ascii_lowercase().ends_with(".zip")).unwrap_or(false))
-        .ok_or("в последнем релизе GitHub нет ZIP-архива")?;
+    let want_exe = id == "SiaSetup";
+    let zip = assets.iter().find(|a| a.get("name").and_then(|x| x.as_str()).map(|n| {
+        let low = n.to_ascii_lowercase();
+        if want_exe { low == "siasetup.exe" } else { low.ends_with(".zip") }
+    }).unwrap_or(false))
+        .ok_or(if want_exe { "в последнем релизе GitHub нет SiaSetup.exe" } else { "в последнем релизе GitHub нет ZIP-архива" })?;
     let file_name = zip.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let url = zip.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let size = zip.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -204,9 +208,18 @@ fn resolve_github_without_api(id: &str, repo: &str) -> Result<GitHubOffer, Strin
     let sums_bytes = winhttp::get_bytes(&sums_url, 2 * 1024 * 1024).map_err(|e| format!("GET SHA256SUMS.txt без API: {e}"))?;
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let prefix = format!("{id}-");
+    let is_self = id == "SiaSetup";
     let (sha256, file_name) = checksum_entries(&sums_text).into_iter()
-        .find(|(_, name)| name.to_ascii_lowercase().ends_with(".zip") && name.starts_with(&prefix))
-        .ok_or_else(|| format!("в SHA256SUMS.txt последнего релиза GitHub нет ZIP для {id}"))?;
+        .find(|(_, name)| if is_self { name.eq_ignore_ascii_case("SiaSetup.exe") } else { name.to_ascii_lowercase().ends_with(".zip") && name.starts_with(&prefix) })
+        .ok_or_else(|| format!("в SHA256SUMS.txt последнего релиза GitHub нет {}", if is_self { "SiaSetup.exe" } else { "ZIP" }))?;
+    if is_self {
+        let version = sums_text.lines().find_map(|l| l.strip_prefix("# SiaSetup version ").map(str::trim))
+            .filter(|v| !v.is_empty() && v.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())))
+            .ok_or("в SHA256SUMS.txt GitHub нет строки # SiaSetup version X.Y.Z")?.to_string();
+        let tag = format!("v{version}");
+        let url = format!("https://github.com/{repo}/releases/latest/download/SiaSetup.exe");
+        return Ok(GitHubOffer { repo: repo.to_string(), tag, version, file_name, url, sha256, size: 0, page_url: format!("https://github.com/{repo}/releases/latest") });
+    }
     let rest = file_name.strip_prefix(&prefix).ok_or("имя ZIP не начинается с ID программы")?;
     let version = rest.split("-release").next().unwrap_or("").to_string();
     if version.is_empty() || version.split('.').any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
@@ -643,6 +656,20 @@ fn prepare_program_archive(
             return Err("SHA-256 архива не совпал с проверенным эталоном источника — распаковка отменена".to_string());
         }
         crate::download_log_line(&format!("ПРОВЕРКА SHA-256: OK для {} из {} — {}", card.id, source.label(), live.sha256));
+        if card.id == "SiaSetup" {
+            // Автономный самообновляемый exe: принимаем напрямую, без ZIP и распаковки.
+            let _ = fs::remove_dir_all(stage);
+            fs::create_dir_all(stage).map_err(|e| format!("stage SiaSetup: {e}"))?;
+            let staged_exe = stage.join("SiaSetup.exe");
+            if fs::rename(zip_path, &staged_exe).is_err() {
+                fs::copy(zip_path, &staged_exe).map_err(|e| format!("SiaSetup.exe: {e}"))?;
+                let _ = fs::remove_file(zip_path);
+            }
+            let v = file_version(&staged_exe).filter(|v| just_installed_label(v)).ok_or("в скачанном SiaSetup.exe нет VERSIONINFO")?;
+            if !version_eq(&v, &live.version) { return Err(format!("версия SiaSetup.exe {v} не совпадает с эталоном {}", live.version)); }
+            crate::download_log_line(&format!("ВЕРСИЯ В EXE: SiaSetup — {v} совпадает с эталоном {}", live.version));
+            return Ok(v);
+        }
         signal_progress(hwnd, |p| { p.op = Op::Verifying; p.percent = None; p.fraction = 0.75; });
         crate::download_log_line(&format!("РАСПАКОВКА: {} -> \"{}\"", zip_path.display(), stage.display()));
         let mut last_extract_pct = 101u32;
