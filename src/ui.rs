@@ -38,6 +38,8 @@ const ID_BTN_RETRY: i32 = 111;
 const ID_SOURCE_LINK: i32 = 112;
 const ID_BTN_STOP: i32 = 113;
 const ID_LOGO: i32 = 114;
+const ID_PROGRESS_FILE: i32 = 115;
+const ID_PROGRESS_FILE_LABEL: i32 = 116;
 
 const IDC_EDIT_MSG: u32 = 0x0143;
 const IDC_SET_MSG: u32 = 0x014E;
@@ -332,15 +334,24 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let stop = create_child(hwnd, "BUTTON", tr.stop, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_STOP, g.body, w - px(200), px(590), px(174), px(38))?;
     unsafe { ShowWindow(stop, SW_HIDE); }
     let progress = create_child(hwnd, "msctls_progress32", "", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, ID_PROGRESS, g.body, px(24), px(651), w - px(48), px(24))?;
+    let file_label = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32 | 0x4000, 0, ID_PROGRESS_FILE_LABEL, g.body, px(24), px(682), w - px(48), px(24))?;
+    let file_progress = create_child(hwnd, "msctls_progress32", "", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, ID_PROGRESS_FILE, g.body, px(24), px(710), w - px(48), px(20))?;
     // Полная ссылка текущей загрузки; длинный путь аккуратно обрезается многоточием.
-    let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32 | 0x4000, 0, ID_SOURCE_LINK, g.body, px(24), px(700), w - px(48), px(24))?;
+    let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32 | 0x4000, 0, ID_SOURCE_LINK, g.body, px(24), px(736), w - px(48), px(24))?;
     unsafe {
         let none = wide("");
         SetWindowTheme(progress, none.as_ptr(), none.as_ptr());
+        SetWindowTheme(file_progress, none.as_ptr(), none.as_ptr());
         SendMessageW(progress, PBM_SETRANGE32, 0, 1000);
         SendMessageW(progress, PBM_SETPOS, 0, 0);
         SendMessageW(progress, PBM_SETBARCOLOR, 0, accent() as LPARAM);
         SendMessageW(progress, PBM_SETBKCOLOR, 0, rgb(255, 240, 230) as LPARAM);
+        SendMessageW(file_progress, PBM_SETRANGE32, 0, 1000);
+        SendMessageW(file_progress, PBM_SETPOS, 0, 0);
+        SendMessageW(file_progress, PBM_SETBARCOLOR, 0, accent() as LPARAM);
+        SendMessageW(file_progress, PBM_SETBKCOLOR, 0, rgb(255, 240, 230) as LPARAM);
+        ShowWindow(file_label, SW_HIDE);
+        ShowWindow(file_progress, SW_HIDE);
     }
     let combo = ctrl(hwnd, ID_LANG);
     for (i, s) in ["RU", "EN", "中文"].iter().enumerate() {
@@ -468,7 +479,7 @@ fn layout(hwnd: HWND) -> Result<(), String> {
     if unsafe { GetClientRect(hwnd, &mut rc) } == 0 { return Err("GetClientRect".to_string()); }
     let w = rc.right; let h = rc.bottom; let m = px(24);
     let list_top = px(92);
-    let list_h = (h - list_top - px(220)).max(px(160));
+    let list_h = (h - list_top - px(280)).max(px(160));
     let list = ctrl(hwnd, ID_LIST);
     unsafe { MoveWindow(list, m, list_top, w - 2 * m, list_h, 1); }
     // На развёрнутом окне (и на широком мониторе) таблица занимает всю ширину:
@@ -490,7 +501,9 @@ fn layout(hwnd: HWND) -> Result<(), String> {
         MoveWindow(ctrl(hwnd, ID_BTN_STOP), retry_x, button_y + px(2), px(174), px(38), 1);
         MoveWindow(ctrl(hwnd, ID_STATUS), m + px(296), button_y - px(4), retry_x - px(12) - (m + px(296)), px(66), 1);
         MoveWindow(ctrl(hwnd, ID_PROGRESS), m, button_y + px(74), w - 2 * m, px(24), 1);
-        MoveWindow(ctrl(hwnd, ID_SOURCE_LINK), m, button_y + px(106), w - 2 * m, px(24), 1);
+        MoveWindow(ctrl(hwnd, ID_PROGRESS_FILE_LABEL), m + px(2), button_y + px(100), w - 2 * m - px(4), px(26), 1);
+        MoveWindow(ctrl(hwnd, ID_PROGRESS_FILE), m, button_y + px(128), w - 2 * m, px(20), 1);
+        MoveWindow(ctrl(hwnd, ID_SOURCE_LINK), m, button_y + px(154), w - 2 * m, px(24), 1);
     }
     Ok(())
 }
@@ -509,6 +522,30 @@ fn fmt_mb(lang_now: Lang, v: f64) -> String {
     if matches!(lang_now, Lang::Ru) { s.replace('.', ",") } else { s }
 }
 
+fn speed_label(lang_now: Lang) -> &'static str {
+    match lang_now { Lang::Ru => "скорость", Lang::En => "speed", Lang::Zh => "速度" }
+}
+
+fn fmt_speed(lang_now: Lang, bps: u64) -> String {
+    if bps >= 1048576 {
+        let unit = match lang_now { Lang::Ru => "МБ/с", _ => "MB/s" };
+        format!("{} {unit}", fmt_mb(lang_now, bps as f64 / 1048576.0))
+    } else {
+        let unit = match lang_now { Lang::Ru => "КБ/с", _ => "KB/s" };
+        format!("{} {unit}", fmt_mb(lang_now, bps as f64 / 1024.0))
+    }
+}
+
+fn file_progress_text(lang_now: Lang, p: &crate::app::ProgressState) -> String {
+    if p.item.is_empty() { return String::new(); }
+    let label = match lang_now { Lang::Ru => "Текущий файл", Lang::En => "Current file", Lang::Zh => "当前文件" };
+    let mut out = format!("{label}: {} · {}%", p.item, p.file_percent());
+    if matches!(p.op, Op::DownloadingProgram | Op::DownloadingDep) && p.speed_bps > 0 {
+        out.push_str(&format!(" · {} {}", speed_label(lang_now), fmt_speed(lang_now, p.speed_bps)));
+    }
+    out
+}
+
 fn progress_status(lang_now: Lang, s: &AppState) -> String {
     let tr = lang::t(lang_now); let p = &s.progress;
     if s.cancel_requested { return tr.stopping.to_string(); }
@@ -525,6 +562,9 @@ fn progress_status(lang_now: Lang, s: &AppState) -> String {
         out.push_str(&format!(" · {} {overall}%", if matches!(lang_now, Lang::Ru) { "итого" } else if matches!(lang_now, Lang::Zh) { "总进度" } else { "overall" }));
     } else {
         out.push_str(&format!(" · {overall}%"));
+    }
+    if matches!(p.op, Op::DownloadingProgram | Op::DownloadingDep) && p.speed_bps > 0 {
+        out.push_str(&format!(" · {} {}", speed_label(lang_now), fmt_speed(lang_now, p.speed_bps)));
     }
     out
 }
@@ -577,6 +617,18 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         EnableWindow(stop, (installing && !cancel_requested) as i32);
         EnableWindow(btn, (ready && !installing && selected > 0) as i32);
         SendMessageW(ctrl(hwnd, ID_PROGRESS), PBM_SETPOS, (overall * 10) as usize, 0);
+        let (show_file_bar, file_pos, file_label) = {
+            let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+            let p = &s.progress;
+            let show = s.installing && p.total > 1 && p.bytes_total > 0;
+            (show, p.file_percent() * 10, if show { file_progress_text(lang_now, p) } else { String::new() })
+        };
+        let file_bar = ctrl(hwnd, ID_PROGRESS_FILE);
+        ShowWindow(file_bar, if show_file_bar { SW_SHOW } else { SW_HIDE });
+        ShowWindow(ctrl(hwnd, ID_PROGRESS_FILE_LABEL), if show_file_bar { SW_SHOW } else { SW_HIDE });
+        SendMessageW(file_bar, PBM_SETPOS, file_pos as usize, 0);
+        set_text(ctrl(hwnd, ID_PROGRESS_FILE_LABEL), &file_label);
+        InvalidateRect(file_bar, std::ptr::null(), 1);
         InvalidateRect(btn, std::ptr::null(), 1);
         InvalidateRect(ctrl(hwnd, ID_LIST), std::ptr::null(), 0);
     }

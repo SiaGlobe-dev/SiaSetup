@@ -660,6 +660,7 @@ fn prepare_program_archive(
             p.step = step_no; p.total = total; p.item = card.id.clone(); p.op = Op::DownloadingProgram;
             p.bytes_done = 0; p.bytes_total = live.size; p.percent = Some(0); p.fraction = 0.0;
             p.source = source.label().to_string(); p.url = live.url.clone();
+            p.begin_transfer(Instant::now());
         });
         crate::download_log_line(&format!("ИСТОЧНИК ЗАГРУЗКИ: {} — {}; URL {}; SHA-256 {}; размер {}", card.id, source.label(), live.url, live.sha256, live.size));
         crate::download_log_line(&format!("СКАЧИВАНИЕ ПРОГРАММЫ: GET {} -> \"{}\"; ожидается {} байт; SHA-256 {}; цель \"{}\"", live.url, zip_path.display(), live.size, live.sha256, target.display()));
@@ -675,7 +676,7 @@ fn prepare_program_archive(
             let bucket = pct / 10;
             if bucket != last_log_bucket { last_log_bucket = bucket; crate::download_log_line(&format!("ЗАГРУЗКА {}: {pct}% — {done} из {totalb} байт ({} / {} МБ)", card.id, done as f64 / 1048576.0, totalb as f64 / 1048576.0)); }
             let frac = if totalb > 0 { done as f64 / totalb as f64 * 0.75 } else { 0.0 };
-            signal_progress(hwnd, |p| { p.op = Op::DownloadingProgram; p.bytes_done = done; p.bytes_total = live.size; p.percent = Some(pct); p.fraction = frac; });
+            signal_progress(hwnd, |p| { p.op = Op::DownloadingProgram; p.bytes_done = done; p.bytes_total = live.size; p.percent = Some(pct); p.fraction = frac; p.sample_transfer(done, now); });
             Ok(())
         })?;
         crate::download_log_line(&format!("СКАЧИВАНИЕ ПРОГРАММЫ: {} получено {} байт из {}, SHA-256 {}", card.id, fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0), source.label(), hash));
@@ -758,8 +759,7 @@ pub fn start_install(hwnd: isize, selected: Vec<ProgramCard>, base: String) {
             s.self_in_place_updated = false;
             s.restarting = false;
             s.installed_this_run.clear();
-            s.progress = ProgressState { active: true, step: 0, total: 0, item: String::new(), op: Op::CheckingDeps,
-                                         bytes_done: 0, bytes_total: 0, source: String::new(), url: String::new(), percent: None, fraction: 0.0 };
+            s.progress = ProgressState { active: true, ..Default::default() };
         }
         post(hwnd, WM_APP_PROGRESS);
         let result = install_inner(hwnd, selected, &base, &tmp, true);
@@ -933,6 +933,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                     p.step = step_no; p.total = total; p.item = dep_label(dep); p.op = Op::DownloadingDep;
                     p.bytes_done = 0; p.bytes_total = dep.size; p.percent = Some(0); p.fraction = 0.0;
                     p.source = "Microsoft".to_string(); p.url = dep.url.clone();
+                    p.begin_transfer(Instant::now());
                 });
                 if !file_name_safe(&dep.filename) { return Err(format!("недопустимое имя установщика {}", dep.filename)); }
                 let file = tmp.join(&dep.filename);
@@ -949,7 +950,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                     let bucket = pct / 10;
                     if bucket != last_log_bucket { last_log_bucket = bucket; crate::download_log_line(&format!("ЗАГРУЗКА {}: {pct}% — {done} из {totalb} байт ({} / {} МБ)", dep.id, done as f64 / 1048576.0, totalb as f64 / 1048576.0)); }
                     let frac = if totalb > 0 { done as f64 / totalb as f64 * 0.7 } else { 0.0 };
-                    signal_progress(hwnd, |p| { p.op = Op::DownloadingDep; p.bytes_done = done; p.bytes_total = dep.size; p.percent = Some(pct); p.fraction = frac; });
+                    signal_progress(hwnd, |p| { p.op = Op::DownloadingDep; p.bytes_done = done; p.bytes_total = dep.size; p.percent = Some(pct); p.fraction = frac; p.sample_transfer(done, now); });
                     Ok(())
                 })?;
                 crate::download_log_line(&format!("СКАЧИВАНИЕ ЗАВИСИМОСТИ: получено {} байт, SHA-256 {}", fs::metadata(&file).map(|m| m.len()).unwrap_or(0), hash));

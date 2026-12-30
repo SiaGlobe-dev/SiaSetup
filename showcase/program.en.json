@@ -15,7 +15,7 @@
     },
     {
       "title": "Honest progress",
-      "text": "The native progress bar and status line show the step number, current program or component, operation, megabytes received and percentage. SiaSetup never invents an internal percentage when an external dependency installer does not report one. Errors stop the indicator and show a reason; rerunning does not overwrite already current installations."
+      "text": "The native overall progress bar and status line show the step number, current program or component, operation, megabytes received, percentage and current download speed in KB/s or MB/s. A multi-step installation adds a separate current-file bar below the overall one, with the program name, its own percentage and speed; it stays hidden for a single step. SiaSetup never invents an internal percentage when an external dependency installer does not report one. Errors stop the indicator and show a reason; rerunning does not overwrite already current installations."
     }
   ],
   "features": [

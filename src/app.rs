@@ -2,6 +2,7 @@
 use crate::lang::Lang;
 use crate::model::{GitHubLookup, LiveRelease, Manifest};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 pub const WM_APP_CATALOG: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 pub const WM_APP_PROGRESS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 2;
@@ -34,12 +35,48 @@ pub struct ProgressState {
     pub url: String,
     pub percent: Option<u32>,
     pub fraction: f64,
+    /// Текущая скорость сетевой загрузки, байт/с (сглаженная по замерам).
+    pub speed_bps: u64,
+    pub(crate) speed_sample_at: Option<Instant>,
+    pub(crate) speed_sample_bytes: u64,
 }
 
 impl Default for ProgressState {
     fn default() -> Self {
         Self { active: false, step: 0, total: 0, item: String::new(), op: Op::CheckingDeps,
-               bytes_done: 0, bytes_total: 0, source: String::new(), url: String::new(), percent: None, fraction: 0.0 }
+               bytes_done: 0, bytes_total: 0, source: String::new(), url: String::new(), percent: None, fraction: 0.0,
+               speed_bps: 0, speed_sample_at: None, speed_sample_bytes: 0 }
+    }
+}
+
+impl ProgressState {
+    pub fn begin_transfer(&mut self, now: Instant) {
+        self.bytes_done = 0;
+        self.speed_bps = 0;
+        self.speed_sample_at = Some(now);
+        self.speed_sample_bytes = 0;
+    }
+
+    pub fn sample_transfer(&mut self, done: u64, now: Instant) {
+        let Some(prev_at) = self.speed_sample_at else {
+            self.speed_sample_at = Some(now);
+            self.speed_sample_bytes = done;
+            return;
+        };
+        let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+        if dt < 0.12 { return; }
+        let delta = done.saturating_sub(self.speed_sample_bytes);
+        let instant = delta as f64 / dt;
+        self.speed_bps = if self.speed_bps == 0 { instant.round() as u64 }
+            else { (self.speed_bps as f64 * 0.55 + instant * 0.45).round() as u64 };
+        self.speed_sample_at = Some(now);
+        self.speed_sample_bytes = done;
+    }
+
+    pub fn file_percent(&self) -> u32 {
+        if let Some(pc) = self.percent { return pc.min(100); }
+        if self.bytes_total == 0 { return 0; }
+        ((self.bytes_done.saturating_mul(100) / self.bytes_total).min(100)) as u32
     }
 }
 
