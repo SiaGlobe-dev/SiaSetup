@@ -105,7 +105,7 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
         map
     });
     // Резерв GitHub без API не делает лишний медленный запрос Content-Length,
-    // если версия, имя ZIP и SHA-256 совпали со Store: это тот же проверенный файл.
+    // если версия, имя файла и SHA-256 совпали со Store: это тот же проверенный файл.
     // Для SiaSetup старая GitHub-версия не может быть выбрана, если Store новее.
     let mut needs_size: Vec<(String, String)> = Vec::new();
     for (id, lookup) in github.iter_mut() {
@@ -117,7 +117,7 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
                 && o.file_name.eq_ignore_ascii_case(store_name)
                 && o.sha256.eq_ignore_ascii_case(&store.sha256) {
                 o.size = store.size;
-                crate::download_log_line(&format!("GITHUB: {id} — размер {} байт взят из Store: версия {}, имя ZIP и SHA-256 совпали", o.size, o.version));
+                crate::download_log_line(&format!("GITHUB: {id} — размер {} байт взят из Store: версия {}, имя файла и SHA-256 совпали", o.size, o.version));
                 continue;
             }
         }
@@ -127,8 +127,8 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
     for (id, url) in needs_size {
         match winhttp::content_length(&url) {
             Ok(sz) if sz > 0 => { if let Some(GitHubLookup::Offer(o)) = github.get_mut(&id) { o.size = sz; } }
-            Ok(_) => { github.insert(id.clone(), GitHubLookup::Unavailable(format!("GitHub вернул нулевой размер ZIP: {url}"))); }
-            Err(e) => { github.insert(id.clone(), GitHubLookup::Unavailable(format!("Content-Length ZIP без API: {e}"))); }
+            Ok(_) => { github.insert(id.clone(), GitHubLookup::Unavailable(format!("GitHub вернул нулевой размер файла: {url}"))); }
+            Err(e) => { github.insert(id.clone(), GitHubLookup::Unavailable(format!("Content-Length файла без API: {e}"))); }
         }
     }
     Ok(LiveCatalog { store: out, github })
@@ -186,7 +186,7 @@ fn parse_github_api_release(id: &str, repo: &str, bytes: &[u8]) -> Result<GitHub
     let url = zip.get("browser_download_url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let size = zip.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
     if file_name.is_empty() || !url.starts_with("https://github.com/") || size == 0 {
-        return Err(format!("у ZIP-архива GitHub некорректные имя, размер или ссылка: \"{file_name}\""));
+        return Err(format!("у файла GitHub некорректные имя, размер или ссылка: \"{file_name}\""));
     }
     let sums_asset = assets.iter().find(|a| a.get("name").and_then(|x| x.as_str()).map(|n| n.eq_ignore_ascii_case("SHA256SUMS.txt")).unwrap_or(false))
         .ok_or("в релизе GitHub нет SHA256SUMS.txt")?;
@@ -200,8 +200,9 @@ fn parse_github_api_release(id: &str, repo: &str, bytes: &[u8]) -> Result<GitHub
 }
 
 /// Если анонимный GitHub API упёрся в лимит (HTTP 403) или недоступен, читаем
-/// SHA256SUMS.txt стабильной ссылки последнего релиза. По имени ZIP получаем
-/// версию, по Content-Length — размер; API-токен и учётные данные не нужны.
+/// SHA256SUMS.txt стабильной ссылки последнего релиза. Для SiaSetup берём
+/// SiaSetup.exe и версию из комментария, для остальных — ZIP и версию из имени.
+/// API-токен и учётные данные не нужны.
 fn resolve_github_without_api(id: &str, repo: &str) -> Result<GitHubOffer, String> {
     let sums_url = format!("https://github.com/{repo}/releases/latest/download/SHA256SUMS.txt");
     crate::download_log_line(&format!("GITHUB: {id} — GET {sums_url} (резерв без API)"));
@@ -258,7 +259,7 @@ fn check_github_release(id: &str) -> GitHubLookup {
         Ok(o) => {
             let size_text = if o.size > 0 { format!("{} байт", o.size) } else { "размер уточняется отдельно".to_string() };
             crate::download_log_line(&format!("GITHUB: {id} — релиз {} (версия {}), файл \"{}\", {}, SHA-256 {}; URL {}; страница {}", o.tag, o.version, o.file_name, size_text, o.sha256, o.url, o.page_url));
-            crate::log_line(&format!("GITHUB: {id} — версия {} (тег {}), ZIP и SHA-256 проверены", o.version, o.tag));
+            crate::log_line(&format!("GITHUB: {id} — версия {} (тег {}), {} и SHA-256 проверены", o.version, o.tag, if id == "SiaSetup" { "SiaSetup.exe" } else { "ZIP" }));
             GitHubLookup::Offer(o)
         }
         Err(e) => {
@@ -610,8 +611,9 @@ fn launch_resumed(plan: &RelaunchPlan) -> Result<u32, String> {
     Ok(child.id())
 }
 
-/// Скачать архив из одного источника, проверить размер и SHA-256, распаковать
-/// в отдельную папку и убедиться, что VERSIONINFO внутри совпадает с эталоном.
+/// Скачать поставку из одного источника и проверить размер, SHA-256 и VERSIONINFO.
+/// Для обычных программ ZIP распаковывается в отдельную папку; SiaSetup.exe
+/// принимается напрямую и сразу переносится в stage как готовый exe.
 /// Целевая папка установки здесь ещё не меняется — поэтому после любой ошибки
 /// GitHub можно безопасно повторить ту же операцию из Sia Store.
 fn prepare_program_archive(
@@ -652,6 +654,10 @@ fn prepare_program_archive(
         })?;
         crate::download_log_line(&format!("СКАЧИВАНИЕ ПРОГРАММЫ: {} получено {} байт из {}, SHA-256 {}", card.id, fs::metadata(zip_path).map(|m| m.len()).unwrap_or(0), source.label(), hash));
         if !hash.eq_ignore_ascii_case(&live.sha256) {
+            if card.id == "SiaSetup" {
+                crate::download_log_line(&format!("ПРОВЕРКА SHA-256: ОШИБКА для {} из {}, скачанный SiaSetup.exe удаляется", card.id, source.label()));
+                return Err("SHA-256 SiaSetup.exe не совпал с проверенным эталоном источника — установка отменена".to_string());
+            }
             crate::download_log_line(&format!("ПРОВЕРКА SHA-256: ОШИБКА для {} из {}, временный ZIP удаляется", card.id, source.label()));
             return Err("SHA-256 архива не совпал с проверенным эталоном источника — распаковка отменена".to_string());
         }
@@ -945,7 +951,8 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
             Work::Program(card, live, source, store_backup) => {
                 let is_self = card.id == "SiaSetup";
                 let target = base.join(card.target_rel());
-                let zip_path = tmp.join(format!("{}.zip", card.id));
+                // SiaSetup скачивается сразу как exe: ни ZIP-файла, ни распаковки.
+                let zip_path = if is_self { tmp.join("SiaSetup.exe") } else { tmp.join(format!("{}.zip", card.id)) };
                 let stage = tmp.join(format!("stage-{}", card.id));
                 crate::log_line(&format!("ШАГ {step_no}/{total}: ПРОГРАММА {} {}", card.id, live.version));
                 // GitHub — основной канал. Sia Store пробуется только после его
@@ -978,9 +985,9 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                 let from_fallback = chosen_source != *source;
                 let (source, live, staged_ver) = (chosen_source, chosen_release, staged_ver);
                 if from_fallback {
-                    crate::log_line(&format!("ЗАГРУЗКА ИЗ РЕЗЕРВА: {} — GitHub не сработал, архив получен и проверен из {}; версия {}", card.id, source.label(), live.version));
+                    crate::log_line(&format!("ЗАГРУЗКА ИЗ РЕЗЕРВА: {} — GitHub не сработал, {} получен и проверен из {}; версия {}", card.id, if is_self { "exe" } else { "архив" }, source.label(), live.version));
                 }
-                crate::log_line(&format!("АРХИВ ПОДТВЕРЖДЁН: {} — {staged_ver}, источник {}, VERSIONINFO и SHA-256 совпали", card.id, source.label()));
+                crate::log_line(&format!("{} ПОДТВЕРЖДЁН: {} — {staged_ver}, источник {}, VERSIONINFO и SHA-256 совпали", if is_self { "EXE" } else { "АРХИВ" }, card.id, source.label()));
                 signal_progress(hwnd, |p| { p.op = Op::Copying; p.percent = None; p.fraction = 0.96; });
                 let staged_exe = stage.join(format!("{}.exe", card.id));
                 if is_self {
