@@ -3,6 +3,7 @@
 mod app;
 mod lang;
 mod model;
+mod runtime_control;
 mod ui;
 mod winhttp;
 mod worker;
@@ -234,6 +235,57 @@ fn main() {
             Err(e) => { println!("{{\"ok\":false,\"error\":\"{}\"}}", e.replace('"', "'").replace('\n', " ")); std::process::exit(3); }
         }
         return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--elevated-install") {
+        // Скрытый дочерний процесс, запущенный самим SiaSetup через UAC (runas).
+        // Он выполняет тот же установщик с повышенным токеном и возвращает итог
+        // родительскому окну через файл результата: stdout скрыт и не читается.
+        let result_path = args.get(pos + 1).cloned().unwrap_or_default();
+        let base = args.get(pos + 2).cloned().unwrap_or_default();
+        let ids: Vec<String> = args.iter().skip(pos + 3).flat_map(|a| a.split(',')).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        let outcome: Result<(u32, u32), String> = (|| {
+            if result_path.trim().is_empty() || base.trim().is_empty() || ids.is_empty() {
+                return Err("SiaSetup: повышенный процесс запущен без пути результата, папки или списка программ".to_string());
+            }
+            if !runtime_control::is_elevated() {
+                return Err("SiaSetup: повышенный процесс не получил права администратора; файлы и службы не изменялись".to_string());
+            }
+            let catalog = worker::fetch_live().map_err(|e| format!("SiaSetup: не загрузить каталог для установки: {e}"))?;
+            let selected = {
+                let mut s = shared().lock().unwrap_or_else(|e| e.into_inner());
+                s.live = catalog.store;
+                s.github = catalog.github;
+                s.catalog_loading = false;
+                s.manifest.programs.iter().filter(|p| ids.iter().any(|x| x.eq_ignore_ascii_case(&p.id))).cloned().collect::<Vec<_>>()
+            };
+            if selected.len() != ids.len() {
+                return Err("SiaSetup: не все выбранные программы найдены во вшитом манифесте".to_string());
+            }
+            log_line(&format!("ПРАВА: дочерний процесс PID {} подтвердил повышенный токен; начинаю установку: {}", std::process::id(), ids.join(", ")));
+            worker::controlled_headless_install(selected, &base)
+        })();
+        let payload = match &outcome {
+            Ok((installed, skipped)) => serde_json::json!({"ok":true,"installed":installed,"skipped":skipped,"ids":ids,"error":""}),
+            Err(e) => serde_json::json!({"ok":false,"installed":0,"skipped":0,"ids":[],"error":e}),
+        };
+        let encoded = serde_json::to_string(&payload).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{e}\"}}"));
+        if !result_path.trim().is_empty() {
+            if let Err(e) = std::fs::write(&result_path, &encoded) {
+                log_line(&format!("ПРАВА: не записать итог повышенной установки в \"{result_path}\": {e}"));
+            }
+        }
+        match outcome {
+            Ok((installed, skipped)) => {
+                log_line(&format!("ПРАВА: дочерний процесс PID {} завершил установку: установлено {installed}, пропущено {skipped}", std::process::id()));
+                // stdout/stderr скрытого процесса могут быть закрыты: результат
+                // уже в файле, печать в консоль здесь привела бы к panic.
+                std::process::exit(0);
+            }
+            Err(e) => {
+                log_line(&format!("ПРАВА: дочерний процесс PID {} — ОШИБКА: {e}", std::process::id()));
+                std::process::exit(5);
+            }
+        }
     }
     if let Some(pos) = args.iter().position(|a| a == "--test-install") {
         let base = args.get(pos + 1).cloned().unwrap_or_default();

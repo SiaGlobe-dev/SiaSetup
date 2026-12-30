@@ -397,8 +397,29 @@ pub fn short_version(version: &str) -> String {
 fn just_installed_label(version: &str) -> bool { !version.is_empty() && version != "0.0.0.0" }
 
 fn quote_win_arg(s: &str) -> String {
-    if !s.is_empty() && !s.contains([' ', '\t', '"']) { s.to_string() }
-    else { format!("\"{}\"", s.replace('"', "\\\"")) }
+    if s.is_empty() { return "\"\"".to_string(); }
+    if !s.contains([' ', '\t', '"']) { return s.to_string(); }
+    // CommandLineToArgvW: перед кавычкой ставится 2n+1 обратных слэшей,
+    // перед закрывающей кавычкой — 2n. Иначе путь с пробелом и обратным
+    // слэшем на конце (или в кавычках) разваливается на лишние аргументы.
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in s.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            out.push('\\');
+        } else if ch == '"' {
+            out.extend(std::iter::repeat('\\').take(backslashes + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    out.extend(std::iter::repeat('\\').take(backslashes));
+    out.push('"');
+    out
 }
 
 fn run_elevated(path: &Path, args: &[String]) -> Result<u32, String> {
@@ -449,7 +470,7 @@ fn retry_busy(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     loop {
         match f() {
             Ok(()) => return Ok(()),
-            Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) && attempt < 7 => {
+            Err(e) if matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)) && attempt < 7 => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(350));
             }
@@ -483,6 +504,89 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Почему выбранным программам нужен повышенный токен. Обычные программы в
+/// доступной пользователю папке не требуют UAC; службы и защищённые каталоги требуют.
+fn selected_elevation_reason(base: &Path, selected: &[ProgramCard]) -> Option<String> {
+    if crate::runtime_control::is_elevated() {
+        return None;
+    }
+    for card in selected {
+        if card.is_apk() {
+            continue;
+        }
+        let target_dir = base.join(card.target_rel());
+        if card.id == "SiaSetup" {
+            // Сам SiaSetup не останавливаем: его запущенный exe подменяется
+            // штатным механизмом rename. Но запись в защищённую папку всё
+            // равно требует повышенного токена.
+            if !crate::runtime_control::directory_writable(&target_dir) {
+                return Some(format!("{}: текущему пользователю недоступна запись в {}", card.id, target_dir.display()));
+            }
+            continue;
+        }
+        let exe = target_dir.join(format!("{}.exe", card.id));
+        if let Some(reason) = crate::runtime_control::needs_elevation(&exe, &target_dir) {
+            return Some(format!("{}: {reason}", card.id));
+        }
+    }
+    None
+}
+
+/// Повторный запуск SiaSetup через UAC (runas) с тем же выбором. Дочерний
+/// процесс пишет итог в отдельный файл: stdout у скрытого elevated-процесса
+/// нельзя надёжно прочитать. До остановки служб и замены файлов UAC-запрос
+/// либо возвращает права, либо отменяется без изменений.
+fn run_elevated_install(base: &Path, selected: &[ProgramCard]) -> Result<InstallReport, String> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let result_path = std::env::temp_dir().join(format!("SiaSetup-elevated-{}-{stamp}.json", std::process::id()));
+    let _ = fs::remove_file(&result_path);
+    let ids: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
+    let exe = std::env::current_exe().map_err(|e| format!("не определить путь SiaSetup для повышения прав: {e}"))?;
+    let args = vec![
+        "--elevated-install".to_string(),
+        result_path.to_string_lossy().into_owned(),
+        base.to_string_lossy().into_owned(),
+        ids.join(","),
+    ];
+    crate::log_line(&format!(
+        "ПРАВА: обычного токена недостаточно; запрашиваю UAC и перезапускаю SiaSetup с повышенными правами ДО остановки служб и замены файлов; выбор: {}",
+        ids.join(", ")
+    ));
+    let exit = match run_elevated(&exe, &args) {
+        Ok(code) => code,
+        Err(e) => {
+            crate::log_line(&format!("ПРАВА: повышенный процесс не выполнен: {e}"));
+            return Err(format!("SiaSetup: повышение прав: {e}"));
+        }
+    };
+    let raw = fs::read_to_string(&result_path).ok();
+    let _ = fs::remove_file(&result_path);
+    let Some(raw) = raw else {
+        return Err(format!("SiaSetup: повышенный процесс завершился с кодом {exit}, но не передал результат установки"));
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("SiaSetup: повреждён результат повышенного процесса: {e}"))?;
+    let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if exit != 0 || !ok {
+        let error = value.get("error").and_then(|v| v.as_str()).unwrap_or("неизвестная ошибка");
+        let message = if error.trim().is_empty() { format!("повышенный процесс завершился с кодом {exit}") } else { error.to_string() };
+        crate::log_line(&format!("ПРАВА: повышенный процесс сообщил ошибку (код {exit}): {message}"));
+        return Err(message);
+    }
+    let installed = value.get("installed").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let skipped = value.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if let Some(list) = value.get("ids").and_then(|v| v.as_array()) {
+        let mut state = lock();
+        for id in list.iter().filter_map(|v| v.as_str()) {
+            if !state.installed_this_run.iter().any(|x| x.eq_ignore_ascii_case(id)) {
+                state.installed_this_run.push(id.to_string());
+            }
+        }
+    }
+    crate::log_line(&format!("ПРАВА: повышенная установка завершена: установлено {installed}, пропущено {skipped}"));
+    Ok(InstallReport { installed, skipped, relaunch: None })
 }
 
 fn old_copy_path(current: &Path) -> PathBuf {
@@ -828,11 +932,19 @@ pub fn headless_install(selected: Vec<ProgramCard>, base: &str) -> Result<(u32, 
     r
 }
 
+/// Установка с той же остановкой и перезапуском, что в GUI. Используется
+/// повышенным дочерним процессом SiaSetup (--elevated-install).
+pub fn controlled_headless_install(selected: Vec<ProgramCard>, base: &str) -> Result<(u32, u32), String> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("SiaSetup-elevated-work-{}-{stamp}", std::process::id()));
+    let r = install_inner(0, selected, base, &tmp, true).map(|r| (r.installed, r.skipped));
+    let _ = fs::remove_dir_all(&tmp);
+    r
+}
+
 fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path, allow_restart: bool) -> Result<InstallReport, String> {
     let base = PathBuf::from(base.trim());
     if !base.is_absolute() { return Err("папка установки должна быть полным путём".to_string()); }
-    fs::create_dir_all(&base).map_err(|e| format!("не создать папку установки {}: {e}", base.display()))?;
-    fs::create_dir_all(tmp).map_err(|e| format!("не создать временную папку {}: {e}", tmp.display()))?;
     let (manifest, live_map, github_map) = { let s = lock(); (s.manifest.clone(), s.live.clone(), s.github.clone()) };
     crate::log_line(&format!("УСТАНОВКА: база=\"{}\", temp=\"{}\"", base.display(), tmp.display()));
     if live_map.is_empty() { return Err("живой каталог Sia Store не загружен".to_string()); }
@@ -851,6 +963,22 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
         crate::log_line(&format!("ПЕРЕЗАПУСК: первым ставится только SiaSetup; после автоматического перезапуска новой версии продолжить: {}",
             if remaining_ids.is_empty() { "других выбранных программ нет".to_string() } else { remaining_ids.join(", ") }));
     }
+    if allow_restart {
+        if let Some(reason) = selected_elevation_reason(&base, &effective_selected) {
+            crate::log_line(&format!("ПРАВА: требуется повышение: {reason}"));
+            signal_progress(hwnd, |p| { p.item = "Проверка прав администратора…".to_string(); p.percent = None; p.fraction = 0.01; });
+            let mut report = run_elevated_install(&base, &effective_selected)?;
+            if gui_self_first && report.installed > 0 {
+                let exe = selected.iter().find(|c| c.id == "SiaSetup").map(|c| base.join(c.target_rel()))
+                    .ok_or_else(|| "не найден целевой путь SiaSetup.exe для перезапуска".to_string())?;
+                report.relaunch = Some(RelaunchPlan { exe, base: base.to_string_lossy().into_owned(), remaining: remaining_ids, lang: lock().lang });
+            }
+            if hwnd != 0 { post(hwnd, WM_APP_REFRESH); }
+            return Ok(report);
+        }
+    }
+    fs::create_dir_all(&base).map_err(|e| format!("не создать папку установки {}: {e}", base.display()))?;
+    fs::create_dir_all(tmp).map_err(|e| format!("не создать временную папку {}: {e}", tmp.display()))?;
 
     let mut needed = BTreeSet::new();
     for c in &effective_selected { for d in &c.deps { needed.insert(d.clone()); } }
@@ -1050,9 +1178,45 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                     crate::log_line(&format!("УСТАНОВЛЕНО: SiaSetup версия {after}; цель \"{}\"; {} ", target.display(), if replaced { "подменён запущенный exe — новая версия заработает после перезапуска" } else { "рабочая копия не была целевым файлом — скопирован отдельный exe" }));
                 } else {
                     crate::log_line(&format!("УСТАНОВКА ФАЙЛОВ: {} -> \"{}\"", stage.display(), target.display()));
+                    let target_exe = target.join(format!("{}.exe", card.id));
+                    // Сначала останавливаем именно ту программу/службу, чей exe
+                    // лежит в целевой папке. APK — обычный файл, его никто не держит.
+                    let control = if card.is_apk() {
+                        None
+                    } else {
+                        match crate::runtime_control::TargetControl::stop(&target_exe) {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                let _ = fs::remove_dir_all(&stage);
+                                let msg = format!("{}: не удалось остановить {} перед заменой файлов: {e}", card.id, target_exe.display());
+                                crate::log_line(&format!("ОСТАНОВКА: ОШИБКА — {msg}"));
+                                return Err(msg);
+                            }
+                        }
+                    };
                     let copy_res = copy_tree(&stage, &target);
                     let _ = fs::remove_dir_all(&stage);
-                    if let Err(e) = copy_res { if e == CANCEL_ERR { return cancel_error(); } return Err(format!("{}: {e}", card.id)); }
+                    if let Err(e) = copy_res {
+                        // Файлы могли замениться частично. Не оставляем службу или
+                        // программу остановленной: возвращаем к работе то, что есть.
+                        let mut restart_note = String::new();
+                        if let Some(mut c) = control {
+                            let was_running = c.was_running();
+                            let errs = c.restart();
+                            if errs.is_empty() {
+                                restart_note = if was_running { "цель возвращена в рабочее состояние".to_string() }
+                                    else { "цель до обновления не работала — запуск не требуется".to_string() };
+                            }
+                            else {
+                                restart_note = format!("не удалось вернуть цель в рабочее состояние: {}", errs.join("; "));
+                                crate::log_line(&format!("ПЕРЕЗАПУСК: ОШИБКА — {}: {restart_note}", card.id));
+                            }
+                        }
+                        let msg = if restart_note.is_empty() { format!("{}: {e}", card.id) } else { format!("{}: {e}. После сбоя замены: {restart_note}", card.id) };
+                        crate::log_line(&format!("УСТАНОВКА ФАЙЛОВ: ОШИБКА — {msg}"));
+                        if e == CANCEL_ERR { return cancel_error(); }
+                        return Err(msg);
+                    }
                     if card.is_apk() {
                         let apk = target.join(card.artifact_name());
                         let apk_size = fs::metadata(&apk).map(|m| m.len()).unwrap_or(0);
@@ -1063,7 +1227,36 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                     } else {
                     let after = file_version(&target.join(format!("{}.exe", card.id))).unwrap_or_default();
                     if !version_eq(&after, &live.version) {
-                        return Err(format!("{}: после установки версия '{after}', ожидалась '{}'", card.id, live.version));
+                        let mut restart_note = String::new();
+                        if let Some(mut c) = control {
+                            let was_running = c.was_running();
+                            let errs = c.restart();
+                            if errs.is_empty() {
+                                restart_note = if was_running { "цель возвращена в рабочее состояние".to_string() }
+                                    else { "цель до обновления не работала — запуск не требуется".to_string() };
+                            }
+                            else {
+                                restart_note = format!("не удалось вернуть цель в рабочее состояние: {}", errs.join("; "));
+                                crate::log_line(&format!("ПЕРЕЗАПУСК: ОШИБКА — {}: {restart_note}", card.id));
+                            }
+                        }
+                        let msg = format!("{}: после установки версия '{after}', ожидалась '{}'. {restart_note}", card.id, live.version);
+                        crate::log_line(&format!("ПРОВЕРКА ВЕРСИИ: ОШИБКА — {msg}"));
+                        return Err(msg);
+                    }
+                    if let Some(mut c) = control {
+                        let was_running = c.was_running();
+                        let errs = c.restart();
+                        if !errs.is_empty() {
+                            let msg = format!("{}: файлы обновлены до версии {after}, но вернуть программу/службу в рабочее состояние не удалось: {}. Запустите её вручную или повторите установку.", card.id, errs.join("; "));
+                            crate::log_line(&format!("ПЕРЕЗАПУСК: ОШИБКА — {msg}"));
+                            return Err(msg);
+                        }
+                        if was_running {
+                            crate::log_line(&format!("ПЕРЕЗАПУСК: {} — цель возвращена в рабочее состояние после замены файлов", card.id));
+                        } else {
+                            crate::log_line(&format!("ПЕРЕЗАПУСК: {} — до обновления не работала, после замены файлов не запускается", card.id));
+                        }
                     }
                     crate::log_line(&format!("УСТАНОВЛЕНО: {} версия {after}; цель \"{}\"", card.id, target.display()));
                     }
