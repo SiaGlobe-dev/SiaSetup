@@ -65,6 +65,7 @@ fn write_log(path: &std::path::Path, s: &str, rotate_daily: bool) {
     use std::io::Write;
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    let mut fresh_day: Option<String> = None;
     if rotate_daily {
         let today = local_day_key();
         let state = DOWNLOAD_LOG_DAY.get_or_init(|| Mutex::new(String::new()));
@@ -74,12 +75,18 @@ fn write_log(path: &std::path::Path, s: &str, rotate_daily: bool) {
             // накопленный файл) — очищаем. Внутри процесса смена дня также ловится.
             if !log_starts_today(path, &today) {
                 let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path);
+                fresh_day = Some(today.clone());
             }
             *active_day = today;
         }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let stamp = local_stamp();
+        // Первая строка нового дня — датированная шапка. Она пишется и при
+        // запуске нового процесса, и при смене даты в уже работающем.
+        if let Some(day) = fresh_day.as_deref() {
+            let _ = writeln!(f, "[{stamp}] [pid {}] === SiaSetup log {day} ===", std::process::id());
+        }
         for line in s.replace('\r', "").split('\n') {
             let _ = writeln!(f, "[{stamp}] [pid {}] {line}", std::process::id());
         }
