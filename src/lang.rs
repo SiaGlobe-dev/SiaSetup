@@ -62,6 +62,9 @@ pub fn bundle_title(l: Lang, profile: &str) -> &'static str {
         ("user", Lang::Ru) => "SiaSetup · Пользовательские утилиты",
         ("user", Lang::En) => "SiaSetup · User Utilities",
         ("user", Lang::Zh) => "SiaSetup · 用户工具",
+        ("siadesk", Lang::Ru) => "SiaSetup · Комплект CORE-SIADESK",
+        ("siadesk", Lang::En) => "SiaSetup · CORE-SIADESK Bundle",
+        ("siadesk", Lang::Zh) => "SiaSetup · CORE-SIADESK 套件",
         _ => "SiaSetup",
     }
 }

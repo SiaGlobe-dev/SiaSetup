@@ -376,6 +376,13 @@ pub fn file_version(path: &Path) -> Option<String> {
 /// корне, остальные — в <база>\<ID>\<ID>.exe. Читается VERSIONINFO файла.
 pub fn installed_version_for(base: &Path, card: &ProgramCard) -> Option<String> {
     let rel = card.target_rel();
+    if card.is_apk() {
+        let folder = base.join(rel);
+        if !folder.join(card.artifact_name()).is_file() { return None; }
+        let marker = folder.join(format!("{}.version", card.id));
+        let v = fs::read_to_string(marker).ok()?.trim().to_string();
+        return just_installed_label(&v).then_some(v);
+    }
     let exe = if card.id == "SiaSetup" { base.join(rel) } else { base.join(rel).join(format!("{}.exe", card.id)) };
     file_version(&exe).filter(|v| just_installed_label(v))
 }
@@ -711,10 +718,18 @@ fn prepare_program_archive(
         crate::download_log_line(&format!("РАСПАКОВКА: {} из {} — успешно", card.id, source.label()));
         let _ = fs::remove_file(zip_path);
         if cancel_requested() { return Err(CANCEL_ERR.to_string()); }
-        let staged_exe = stage.join(format!("{}.exe", card.id));
+        let artifact = card.artifact_name();
+        if card.is_apk() {
+            let apk = stage.join(&artifact);
+            let apk_size = fs::metadata(&apk).map(|m| m.len()).unwrap_or(0);
+            if apk_size == 0 { return Err(format!("в архиве нет непустого {artifact}")); }
+            crate::download_log_line(&format!("APK ПОДТВЕРЖДЁН: {} из {} — файл \"{artifact}\", {apk_size} байт, SHA-256 ZIP и CRC-32 совпали; версия {} по каталогу", card.id, source.label(), live.version));
+            return Ok(live.version.clone());
+        }
+        let staged_exe = stage.join(&artifact);
         let staged_ver = match file_version(&staged_exe) {
             Some(v) if just_installed_label(&v) => v,
-            _ => return Err(format!("в архиве нет читаемого {}.exe", card.id)),
+            _ => return Err(format!("в архиве нет читаемого {artifact}")),
         };
         if !version_eq(&staged_ver, &live.version) {
             return Err(format!("версия в архиве {staged_ver}, в каталоге {}", live.version));
@@ -1009,9 +1024,13 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                 if from_fallback {
                     crate::log_line(&format!("ЗАГРУЗКА ИЗ РЕЗЕРВА: {} — GitHub не сработал, {} получен и проверен из {}; версия {}", card.id, if is_self { "exe" } else { "архив" }, source.label(), live.version));
                 }
-                crate::log_line(&format!("{} ПОДТВЕРЖДЁН: {} — {staged_ver}, источник {}, VERSIONINFO и SHA-256 совпали", if is_self { "EXE" } else { "АРХИВ" }, card.id, source.label()));
+                if !is_self && card.is_apk() {
+                    crate::log_line(&format!("APK ПОДТВЕРЖДЁН: {} — {staged_ver}, источник {}, файл {}, SHA-256 архива, CRC-32 и размер совпали", card.id, source.label(), card.artifact_name()));
+                } else {
+                    crate::log_line(&format!("{} ПОДТВЕРЖДЁН: {} — {staged_ver}, источник {}, VERSIONINFO и SHA-256 совпали", if is_self { "EXE" } else { "АРХИВ" }, card.id, source.label()));
+                }
                 signal_progress(hwnd, |p| { p.op = Op::Copying; p.percent = None; p.fraction = 0.96; });
-                let staged_exe = if is_self { stage.join(card.target_rel()) } else { stage.join(format!("{}.exe", card.id)) };
+                let staged_exe = if is_self { stage.join(card.target_rel()) } else { stage.join(card.artifact_name()) };
                 if is_self {
                     let replaced = match install_self_binary(&staged_exe, &target, &live) {
                         Ok(v) => v,
@@ -1033,11 +1052,20 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                     let copy_res = copy_tree(&stage, &target);
                     let _ = fs::remove_dir_all(&stage);
                     if let Err(e) = copy_res { if e == CANCEL_ERR { return cancel_error(); } return Err(format!("{}: {e}", card.id)); }
+                    if card.is_apk() {
+                        let apk = target.join(card.artifact_name());
+                        let apk_size = fs::metadata(&apk).map(|m| m.len()).unwrap_or(0);
+                        if apk_size == 0 { return Err(format!("{}: после установки нет непустого {}", card.id, card.artifact_name())); }
+                        let marker = target.join(format!("{}.version", card.id));
+                        fs::write(&marker, format!("{}\n", live.version)).map_err(|e| format!("{}: запись версии APK {}: {e}", card.id, marker.display()))?;
+                        crate::log_line(&format!("УСТАНОВЛЕНО: {} версия {}; APK-файл {} ({apk_size} байт) скопирован в \"{}\"; установка на телефон не выполняется, файл готов для передачи и открытия на Android", card.id, live.version, card.artifact_name(), target.display()));
+                    } else {
                     let after = file_version(&target.join(format!("{}.exe", card.id))).unwrap_or_default();
                     if !version_eq(&after, &live.version) {
                         return Err(format!("{}: после установки версия '{after}', ожидалась '{}'", card.id, live.version));
                     }
                     crate::log_line(&format!("УСТАНОВЛЕНО: {} версия {after}; цель \"{}\"", card.id, target.display()));
+                    }
                 }
                 signal_progress(hwnd, |p| { p.fraction = 1.0; p.percent = Some(100); });
                 installed += 1;

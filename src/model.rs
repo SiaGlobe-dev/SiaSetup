@@ -31,6 +31,12 @@ pub struct ProgramCard {
     /// Назначается в main из имени текущего файла, а не берётся из универсального манифеста.
     #[serde(default)]
     pub self_exe: Option<String>,
+    /// Основной файл поставки: exe программы или apk для Android-компонента.
+    #[serde(default)]
+    pub artifact: Option<String>,
+    /// runtime из реестра: rust/android не требуют внешнего runtime-пакета.
+    #[serde(default)]
+    pub runtime: Option<String>,
     /// Путь относительно выбранной папки установки. У SiaSetup это корневой
     /// SiaSetup.exe, у остальных программ — подпапка с их ID.
     #[serde(default)]
@@ -54,6 +60,15 @@ impl ProgramCard {
         } else {
             self.id.clone()
         }
+    }
+
+    pub fn artifact_name(&self) -> String {
+        if self.id == "SiaSetup" { return self.target_rel(); }
+        self.artifact.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("{}.exe", self.id))
+    }
+
+    pub fn is_apk(&self) -> bool {
+        self.id != "SiaSetup" && self.artifact_name().to_ascii_lowercase().ends_with(".apk")
     }
 }
 
@@ -143,8 +158,9 @@ impl Manifest {
         if m.schema != "sia.setup.manifest/1" { return Err(format!("неизвестная схема вшитого манифеста: {}", m.schema)); }
         if m.programs.is_empty() { return Err("вшитый манифест не содержит программ".to_string()); }
         for p in &m.programs {
+            let dependency_free = p.id == "SiaSetup" || matches!(p.runtime.as_deref(), Some("rust") | Some("android"));
             if p.summary.trim().is_empty() || p.stack.trim().is_empty() || p.maturity.trim().is_empty()
-                || (p.deps.is_empty() && p.id != "SiaSetup") {
+                || (p.deps.is_empty() && !dependency_free) {
                 return Err(format!("в манифесте не заполнена карточка {}", p.id));
             }
             for d in &p.deps {
@@ -160,6 +176,7 @@ impl Manifest {
             "plc" => &["SiaSetup", "SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio"],
             "sys" => &["SiaSetup", "SiaAI-Status", "SiaBlank"],
             "user" => &["SiaSetup", "SiaTaskRun", "SiaEdit", "SiaMotion"],
+            "siadesk" => &["SiaSetup", "SiaDeskClient", "SiaDeskServer", "SiaDeskService", "SiaDeskAndroid"],
             _ => &["SiaSetup", "SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio"],
         };
         self.programs.retain(|p| ids.contains(&p.id.as_str()));
