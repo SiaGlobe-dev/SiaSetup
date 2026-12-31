@@ -19,21 +19,67 @@
     }
   ],
   "features": [
-    {"title": "GitHub 为主来源，Sia Store 为备用", "text": "同时检查 GitHub Releases 与实时 Store；GitHub API 限额时通过 releases/latest/download/SHA256SUMS.txt 无 API 读取版本和 SHA-256。表格分别显示 Store、GitHub 和“已安装”，当前版本取两者较高者。只要 GitHub 版本不旧于 Store（包括两者相等），就从 GitHub 下载，避免增加本站负载。若 GitHub 严格落后、不可用，或其归档未通过 SHA-256、解压和版本校验，则自动改用 Sia Store。Store TLS 失败时仅使用官方 HTTP/IPv4 备用路径并强制校验 SHA-256。"},
-    {"title": "六个程序统一智能复选框", "text": "第一行 SiaSetup，随后 SiaPLC-FBD-Mini、HMI-Mini、Flasher、Atlas 和 AiStudio。每个程序：目标文件夹中缺失或版本低于 max(Store, GitHub) 时默认勾选；相等或更新时取消。更改文件夹会重新计算。手动勾选可强制重装。选中 0 个时安装按钮禁用，状态提示所有程序均为最新。"},
-    {"title": "页眉品牌徽标与应用图标", "text": "两行标题左侧是来自 siaplc.ru 的规范 SiaGlobe 徽标，位于白色方块上；文字按统一间距右移。同一白色方块徽标以多尺寸 .ico 资源嵌入 SiaSetup.exe（16×16、32×32、48×48、256×256），显示在资源管理器、任务栏和窗口标题栏中。徽标由 GDI+ 按当前 DPI 清晰栅格化，不引入重型库。"},
-    {"title": "启动时立即最大化铺满屏幕", "text": "窗口无需手动操作即最大化展开到整个桌面。表格按可用高度和宽度拉伸，额外宽度分配给“用途”列。“还原”按钮可恢复普通窗口大小。"},
-    {"title": "下载日志仅保留当天", "text": "SiaSetup-download.log 只保存当前本地日历日的技术记录。新的一天首次写入时会完整清空且不保留归档，第一行是带当前日期的标题“=== SiaSetup log YYYY-MM-DD ===”。当天继续追加，包括重新启动。主日志 SiaSetup.log 仍保留程序的运行历史。"},
-    {"title": "“已安装”列立即更新", "text": "从目标文件夹的 VERSIONINFO 读取实际版本（SiaSetup.exe 在根目录，其余在各自子文件夹），缺失显示 —。每个成功安装步骤后，该列立即显示新版本，该行复选框取消，按钮计数减少；其他行的手动选择保持不变。"},
-    {"title": "彩色成熟度迷你条", "text": "文本列改为紧凑的 60×9 像素色条：已完整实现 100% 绿色，核心功能已就绪 65% 橙色，积极开发中 30% 琥珀色。列宽 85 像素，腾出的宽度给“用途”。鼠标悬停时通过标准系统 Tooltip 显示完整的 RU/EN/ZH 本地化成熟度文本。"},
-    {"title": "自更新与自动重启", "text": "正在运行的 SiaSetup.exe 重命名为 .old，经过校验的新副本写入原位置，替换失败会回滚。随后 SiaSetup 会自行启动新版本并关闭旧窗口。如果同时选择了其他程序，新版本会自动继续安装；如果只选择了 SiaSetup，则立即打开更新后的窗口。"},
-    {"title": "表格中显示系统组件", "text": "程序下方列出 .NET 10 Desktop Runtime、.NET 8 Desktop Runtime 和 WebView2 Runtime 的版本及实际“已安装 / 未安装”状态。它们没有单独复选框：仅在所选程序需要时自动安装，已安装的组件不会重复下载。"},
-    {"title": "完整性校验", "text": "解压前核对归档的大小和 SHA-256；内置小型解码器验证路径与 CRC-32。"},
-    {"title": "原生 Win32，三种语言", "text": "单个紧凑 Rust exe，使用 WinHTTP 和 comctl32，不含 .NET 或打包器；界面支持 RU、EN、中文。"}
-    ,{"title": "“停止”按钮", "text": "安装时进度条右侧会显示可用的“停止”按钮。网络缓慢时，它可中止当前下载、删除临时文件，并让窗口带着明确提示回到可操作状态；可更改选择后重新开始。"}
-    ,{"title": "两个日志：运行与下载", "text": "SiaSetup.log 记录程序运行：窗口、来源检查、GitHub 或 Store 选择、安装步骤、自更新、用户停止和结果。独立的 SiaSetup-download.log 记录 TLS/备用路径、GitHub API 与 SHA256SUMS.txt、所有链接、大小、进度、SHA-256、解压和复制文件。安装时进度条下方会显示来源和完整链接。"}
+    {
+      "title": "GitHub 为主来源，Sia Store 为备用",
+      "text": "同时检查 GitHub Releases 与实时 Store；GitHub API 限额时通过 releases/latest/download/SHA256SUMS.txt 无 API 读取版本和 SHA-256。表格分别显示 Store、GitHub 和“已安装”，当前版本取两者较高者。只要 GitHub 版本不旧于 Store（包括两者相等），就从 GitHub 下载，避免增加本站负载。若 GitHub 严格落后、不可用，或其归档未通过 SHA-256、解压和版本校验，则自动改用 Sia Store。Store TLS 失败时仅使用官方 HTTP/IPv4 备用路径并强制校验 SHA-256。"
+    },
+    {
+      "title": "六个程序统一智能复选框",
+      "text": "第一行 SiaSetup，随后 SiaPLC-FBD-Mini、HMI-Mini、Flasher、Atlas 和 AiStudio。每个程序：目标文件夹中缺失或版本低于 max(Store, GitHub) 时默认勾选；相等或更新时取消。更改文件夹会重新计算。手动勾选可强制重装。选中 0 个时安装按钮禁用，状态提示所有程序均为最新。"
+    },
+    {
+      "title": "页眉品牌徽标与应用图标",
+      "text": "两行标题左侧是来自 siaplc.ru 的规范 SiaGlobe 徽标，位于白色方块上；文字按统一间距右移。同一白色方块徽标以多尺寸 .ico 资源嵌入 SiaSetup.exe（16×16、32×32、48×48、256×256），显示在资源管理器、任务栏和窗口标题栏中。徽标由 GDI+ 按当前 DPI 清晰栅格化，不引入重型库。"
+    },
+    {
+      "title": "启动时立即最大化铺满屏幕",
+      "text": "窗口无需手动操作即最大化展开到整个桌面。表格按可用高度和宽度拉伸，额外宽度分配给“用途”列。“还原”按钮可恢复普通窗口大小。"
+    },
+    {
+      "title": "下载日志仅保留当天",
+      "text": "SiaSetup-download.log 只保存当前本地日历日的技术记录。新的一天首次写入时会完整清空且不保留归档，第一行是带当前日期的标题“=== SiaSetup log YYYY-MM-DD ===”。当天继续追加，包括重新启动。主日志 SiaSetup.log 仍保留程序的运行历史。"
+    },
+    {
+      "title": "“已安装”列立即更新",
+      "text": "从目标文件夹的 VERSIONINFO 读取实际版本（SiaSetup.exe 在根目录，其余在各自子文件夹），缺失显示 —。每个成功安装步骤后，该列立即显示新版本，该行复选框取消，按钮计数减少；其他行的手动选择保持不变。"
+    },
+    {
+      "title": "彩色成熟度迷你条",
+      "text": "文本列改为紧凑的 60×9 像素色条：已完整实现 100% 绿色，核心功能已就绪 65% 橙色，积极开发中 30% 琥珀色。列宽 85 像素，腾出的宽度给“用途”。鼠标悬停时通过标准系统 Tooltip 显示完整的 RU/EN/ZH 本地化成熟度文本。"
+    },
+    {
+      "title": "自更新与自动重启",
+      "text": "正在运行的 SiaSetup.exe 重命名为 .old，经过校验的新副本写入原位置，替换失败会回滚。随后 SiaSetup 会自行启动新版本并关闭旧窗口。如果同时选择了其他程序，新版本会自动继续安装；如果只选择了 SiaSetup，则立即打开更新后的窗口。"
+    },
+    {
+      "title": "表格中显示系统组件",
+      "text": "程序下方列出 .NET 10 Desktop Runtime、.NET 8 Desktop Runtime 和 WebView2 Runtime 的版本及实际“已安装 / 未安装”状态。它们没有单独复选框：仅在所选程序需要时自动安装，已安装的组件不会重复下载。"
+    },
+    {
+      "title": "完整性校验",
+      "text": "解压前核对归档的大小和 SHA-256；内置小型解码器验证路径与 CRC-32。"
+    },
+    {
+      "title": "原生 Win32，三种语言",
+      "text": "单个紧凑 Rust exe，使用 WinHTTP 和 comctl32，不含 .NET 或打包器；界面支持 RU、EN、中文。"
+    },
+    {
+      "title": "“停止”按钮",
+      "text": "安装时进度条右侧会显示可用的“停止”按钮。网络缓慢时，它可中止当前下载、删除临时文件，并让窗口带着明确提示回到可操作状态；可更改选择后重新开始。"
+    },
+    {
+      "title": "两个日志：运行与下载",
+      "text": "SiaSetup.log 记录程序运行：窗口、来源检查、GitHub 或 Store 选择、安装步骤、自更新、用户停止和结果。独立的 SiaSetup-download.log 记录 TLS/备用路径、GitHub API 与 SHA256SUMS.txt、所有链接、大小、进度、SHA-256、解压和复制文件。安装时进度条下方会显示来源和完整链接。"
+    }
   ],
   "themes": [
-    {"id": "luma-1", "title": "LUMA-1", "preview": "preview-luma-1.webp", "screen": "screen-luma-1.png"}
-  ]
+    {
+      "id": "luma-1",
+      "title": "LUMA-1",
+      "preview": "preview-luma-1.webp",
+      "screen": "screen-luma-1.png"
+    }
+  ],
+  "repo": "https://github.com/SiaGlobe-dev/SiaSetup",
+  "releases_url": "https://github.com/SiaGlobe-dev/SiaSetup/releases"
 }
