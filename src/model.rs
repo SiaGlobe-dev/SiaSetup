@@ -154,42 +154,54 @@ impl GitHubOffer {
     }
 }
 
-/// Разобрать имя файла установщика: точное штатное имя либо копия, которую
-/// браузер сохранил с номером « (1)», « (2)». Любые добавленные вручную
-/// окончания не принимаются: по имени EXE выбирается комплект и самообновление.
-/// Возвращает (штатное имя файла, профиль комплекта).
-pub fn installer_identity(file_name: &str) -> Option<(&'static str, &'static str)> {
-    const NAMES: [(&str, &str, &str); 5] = [
-        ("SiaSetup.exe", "siasetup", "base"),
-        ("SiaSetup-Core-SiaPLC-Applications.exe", "siasetup-core-siaplc-applications", "plc"),
-        ("SiaSetup-System-Utilities-SiaGlobe.exe", "siasetup-system-utilities-siaglobe", "sys"),
-        ("SiaSetup-User-Utilities.exe", "siasetup-user-utilities", "user"),
-        ("SiaSetup-CORE-SIADESK.exe", "siasetup-core-siadesk", "siadesk"),
-    ];
-    let lower = file_name.trim().to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe")?;
-    let mut name = stem.trim_end();
-    loop {
-        let Some(open) = name.rfind('(') else { break; };
-        if !name.ends_with(')') { break; }
-        let inner = &name[open + 1..name.len() - 1];
-        let before = &name[..open];
-        let spaced = before.as_bytes().last().map(|b| b.is_ascii_whitespace()).unwrap_or(false);
-        if !spaced || inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) { break; }
-        name = before.trim_end();
+/// Наборы, среди которых пользователь выбирает в одном универсальном SiaSetup.exe.
+/// «base» остаётся совместимым алиасом SiaPLC и отдельной строкой не показывается.
+pub const BUNDLE_PROFILES: [&str; 4] = ["plc", "sys", "user", "siadesk"];
+
+/// Имя папки набора по умолчанию (рядом с папкой комплекта или под общей папкой).
+pub fn bundle_folder_name(profile: &str) -> &'static str {
+    match profile {
+        "sys" => "SiaSetup-System-Utilities",
+        "user" => "SiaSetup-User-Utilities",
+        "siadesk" => "SiaSetup-CORE-SIADESK",
+        _ => "SiaSetup-Core-SiaPLC-Applications",
     }
-    NAMES.iter().find(|(_, lower_name, _)| *lower_name == name)
-        .map(|(canonical, _, profile)| (*canonical, *profile))
 }
 
-pub fn canonical_installer_for_profile(profile: &str) -> &'static str {
-    match profile {
-        "plc" => "SiaSetup-Core-SiaPLC-Applications.exe",
-        "sys" => "SiaSetup-System-Utilities-SiaGlobe.exe",
-        "user" => "SiaSetup-User-Utilities.exe",
-        "siadesk" => "SiaSetup-CORE-SIADESK.exe",
-        _ => "SiaSetup.exe",
+fn bundle_hint_from_folder(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    if n.contains("siadesk") { Some("siadesk") }
+    else if n.contains("system-utilities") { Some("sys") }
+    else if n.contains("user-utilities") { Some("user") }
+    else if n.contains("core-siaplc") || n.contains("siaplc-applications") { Some("plc") }
+    else { None }
+}
+
+/// Автовыбор набора по папке запуска. Смотрим саму папку и ближайших
+/// родителей: SiaSetup.exe может лежать как в папке набора, так и в её
+/// подпапке SiaSetup. Явный выбор пользователя в окне всегда важнее.
+pub fn detect_bundle_from_dir(path: &str) -> Option<&'static str> {
+    for ancestor in std::path::Path::new(path).ancestors().take(5) {
+        if let Some(name) = ancestor.file_name().and_then(|s| s.to_str()) {
+            if let Some(profile) = bundle_hint_from_folder(name) { return Some(profile); }
+        }
     }
+    None
+}
+
+/// Папки по умолчанию для каждого набора. Если SiaSetup.exe лежит в папке
+/// названного набора, этот набор ставится в неё, а соседние — в одноимённые
+/// папки рядом. В произвольной папке каждый набор получает свою подпапку.
+pub fn initial_bundle_dirs(default_dir: &str) -> BTreeMap<String, String> {
+    let dir = std::path::Path::new(default_dir);
+    let matched = detect_bundle_from_dir(default_dir);
+    let root = if matched.is_some() { dir.parent().unwrap_or(dir).to_path_buf() } else { dir.to_path_buf() };
+    let mut map = BTreeMap::new();
+    for profile in BUNDLE_PROFILES {
+        let target = if Some(profile) == matched { dir.to_path_buf() } else { root.join(bundle_folder_name(profile)) };
+        map.insert(profile.to_string(), target.to_string_lossy().into_owned());
+    }
+    map
 }
 
 impl Manifest {
@@ -240,43 +252,43 @@ impl Manifest {
 }
 
 #[cfg(test)]
-mod installer_name_tests {
-    use super::installer_identity;
+mod bundle_folder_tests {
+    use super::{detect_bundle_from_dir, initial_bundle_dirs, BUNDLE_PROFILES};
+    use std::collections::BTreeMap;
 
     #[test]
-    fn recognizes_all_five_canonical_installers() {
-        assert_eq!(installer_identity("SiaSetup.exe").map(|x| x.1), Some("base"));
-        assert_eq!(installer_identity("SiaSetup-Core-SiaPLC-Applications.exe").map(|x| x.1), Some("plc"));
-        assert_eq!(installer_identity("SiaSetup-System-Utilities-SiaGlobe.exe").map(|x| x.1), Some("sys"));
-        assert_eq!(installer_identity("SiaSetup-User-Utilities.exe").map(|x| x.1), Some("user"));
-        assert_eq!(installer_identity("SiaSetup-CORE-SIADESK.exe").map(|x| x.1), Some("siadesk"));
+    fn example_desktop_folder_selects_system_utilities() {
+        let dir = r"C:\Users\user\Desktop\111111111\SiaSetup-System-Utilities";
+        assert_eq!(detect_bundle_from_dir(dir), Some("sys"));
+        let dirs = initial_bundle_dirs(dir);
+        assert_eq!(dirs["sys"], dir);
+        for profile in BUNDLE_PROFILES {
+            if profile != "sys" {
+                assert_eq!(std::path::Path::new(&dirs[profile]).parent().unwrap(), std::path::Path::new(r"C:\Users\user\Desktop\111111111"));
+            }
+        }
+        assert!(dirs["plc"].ends_with("SiaSetup-Core-SiaPLC-Applications"));
+        assert!(dirs["user"].ends_with("SiaSetup-User-Utilities"));
+        assert!(dirs["siadesk"].ends_with("SiaSetup-CORE-SIADESK"));
     }
 
     #[test]
-    fn browser_duplicate_numbers_keep_canonical_name_and_bundle() {
-        for file in [
-            "SiaSetup-System-Utilities-SiaGlobe (1).exe",
-            "SiaSetup-System-Utilities-SiaGlobe (2).exe",
-            "siasetup-system-utilities-siaglobe (12).EXE",
-            "SiaSetup-System-Utilities-SiaGlobe (1) (2).exe",
-        ] {
-            assert_eq!(installer_identity(file), Some(("SiaSetup-System-Utilities-SiaGlobe.exe", "sys")), "{file}");
-        }
-        assert_eq!(installer_identity("SiaSetup (1).exe"), Some(("SiaSetup.exe", "base")));
-        assert_eq!(installer_identity("SiaSetup-User-Utilities (2).exe").map(|x| x.1), Some("user"));
+    fn subfolder_of_named_section_still_selects_its_bundle() {
+        assert_eq!(detect_bundle_from_dir(r"C:\Tools\SiaSetup-System-Utilities\SiaSetup"), Some("sys"));
+        assert_eq!(detect_bundle_from_dir(r"C:\Apps\SiaSetup-User-Utilities\SiaSetup"), Some("user"));
+        assert_eq!(detect_bundle_from_dir(r"C:\Apps\SiaSetup-CORE-SIADESK\inner"), Some("siadesk"));
+        assert_eq!(detect_bundle_from_dir(r"C:\Apps\SiaSetup-Core-SiaPLC-Applications\inner"), Some("plc"));
     }
 
     #[test]
-    fn arbitrary_rename_is_not_treated_as_a_bundle() {
-        for file in [
-            "SiaSetup-System-Utilities-SiaGlobe-sdfsdfdsfsdfsds.exe",
-            "SiaSetup-System-Utilities-SiaGlobe - копия.exe",
-            "SiaSetup-System-Utilities-SiaGlobe (1) extra.exe",
-            "SiaSetup-System-Utilities-SiaGlobe().exe",
-            "SiaSetup-System-Utilities-SiaGlobe.exe.exe",
-            "MySetup.exe",
-        ] {
-            assert_eq!(installer_identity(file), None, "{file}");
+    fn unknown_folder_keeps_plc_visible_and_creates_bundle_subfolders() {
+        let dir = r"C:\Temp\111111111";
+        assert_eq!(detect_bundle_from_dir(dir), None);
+        let dirs: BTreeMap<String, String> = initial_bundle_dirs(dir);
+        for (profile, target) in &dirs {
+            assert_eq!(std::path::Path::new(target).parent().unwrap(), std::path::Path::new(dir), "{profile}");
+            assert!(std::path::Path::new(target).file_name().is_some());
         }
+        assert!(dirs["plc"].ends_with("SiaSetup-Core-SiaPLC-Applications"));
     }
 }

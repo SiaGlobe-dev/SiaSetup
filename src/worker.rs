@@ -700,12 +700,15 @@ fn run_elevated_install(hwnd: isize, base: &Path, selected: &[ProgramCard]) -> R
     let _ = fs::remove_file(&result_path);
     let _ = fs::remove_file(&progress_path);
     let ids: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
+    let bundle = lock().bundle_profile.clone();
     let exe = std::env::current_exe().map_err(|e| format!("не определить путь SiaSetup для повышения прав: {e}"))?;
     let args = vec![
         "--elevated-install".to_string(),
         result_path.to_string_lossy().into_owned(),
         base.to_string_lossy().into_owned(),
         ids.join(","),
+        "--bundle".to_string(),
+        bundle,
     ];
     crate::log_line(&format!(
         "ПРАВА: обычного токена недостаточно; запрашиваю UAC и перезапускаю SiaSetup с повышенными правами ДО остановки служб и замены файлов; выбор: {}",
@@ -757,6 +760,34 @@ fn old_copy_path(current: &Path) -> PathBuf {
 fn path_key(path: &Path) -> String {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy().trim_start_matches("\\\\?\\").replace('/', "\\").to_lowercase()
+}
+
+/// Старые версии программ SiaGlobe ищут кнопкой обновления установщик своего
+/// комплекта по прежнему имени. Это не отдельный установщик и не выбор набора:
+/// рядом с единственным SiaSetup.exe кладётся байтовая копия того же
+/// универсального бинарника. Она нужна только как совместимая точка входа.
+fn legacy_launcher_alias(profile: &str) -> Option<&'static str> {
+    match profile {
+        "sys" => Some("SiaSetup-System-Utilities-SiaGlobe.exe"),
+        "user" => Some("SiaSetup-User-Utilities.exe"),
+        "siadesk" => Some("SiaSetup-CORE-SIADESK.exe"),
+        "plc" => Some("SiaSetup-Core-SiaPLC-Applications.exe"),
+        _ => None,
+    }
+}
+
+fn ensure_compatibility_launchers(installed: &Path) {
+    let Some(parent) = installed.parent() else { return; };
+    let profile = lock().bundle_profile.clone();
+    let Some(alias) = legacy_launcher_alias(&profile) else { return; };
+    for name in ["SiaSetup.exe", alias] {
+        let path = parent.join(name);
+        if path_key(&path) == path_key(installed) || path.exists() { continue; }
+        match fs::copy(installed, &path) {
+            Ok(bytes) => crate::log_line(&format!("СОВМЕСТИМОСТЬ: для прежних кнопок обновления создана байтовая копия универсального SiaSetup — \"{}\" ({bytes} байт); набор всё равно выбирается в окне, имя файла ничего не меняет", path.display())),
+            Err(e) => crate::log_line(&format!("СОВМЕСТИМОСТЬ: не удалось создать копию \"{}\" ({e}); единственный SiaSetup.exe уже установлен и работает", path.display())),
+        }
+    }
 }
 
 /// Удалить SiaSetup.exe.old, оставшийся от прошлого самообновления.
@@ -842,6 +873,7 @@ fn install_self_binary(staged: &Path, target: &Path, live: &LiveRelease) -> Resu
             }
         }
         crate::log_line(&format!("САМООБНОВЛЕНИЕ: новая версия {} записана на место запущенного SiaSetup.exe; прежняя копия \"{}\" будет удалена при следующем запуске", live.version, old.display()));
+        ensure_compatibility_launchers(&current);
         return Ok(true);
     }
 
@@ -855,6 +887,7 @@ fn install_self_binary(staged: &Path, target: &Path, live: &LiveRelease) -> Resu
         return Err(format!("SiaSetup.exe в целевой папке имеет версию '{after}', ожидалась '{}'", live.version));
     }
     crate::log_line(&format!("УСТАНОВЛЕНО: SiaSetup версия {after}; цель \"{}\"", target.display()));
+    ensure_compatibility_launchers(target);
     Ok(false)
 }
 

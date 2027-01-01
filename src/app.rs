@@ -97,8 +97,13 @@ pub enum SelfState {
 }
 
 pub struct AppState {
+    /// Полный универсальный манифест. Из него при смене набора заново
+    /// выбираются программы активного комплекта.
+    pub full_manifest: Manifest,
     pub manifest: Manifest,
     pub bundle_profile: String,
+    /// Папка установки, выбранная пользователем для каждого набора.
+    pub bundle_dirs: BTreeMap<String, String>,
     pub default_dir: String,
     pub install_dir: String,
     pub lang: Lang,
@@ -134,12 +139,56 @@ impl AppState {
         let catalog_order = (0..manifest.programs.len()).collect();
         let checked = manifest.programs.iter().map(|p| p.id != "SiaSetup").collect();
         let installed = manifest.programs.iter().map(|p| crate::worker::installed_version_for(std::path::Path::new(&default_dir), p)).collect();
-        Self { manifest, bundle_profile: "base".to_string(), default_dir: default_dir.clone(), install_dir: default_dir, checked,
+        let full_manifest = manifest.clone();
+        Self { manifest, full_manifest, bundle_profile: "plc".to_string(), bundle_dirs: BTreeMap::new(), default_dir: default_dir.clone(), install_dir: default_dir, checked,
                installed, catalog_order,
                installed_this_run: Vec::new(),
                self_status: None, self_in_place_updated: false, restarting: false, resumed_after_self_update: false,
                lang: Lang::Ru, live: BTreeMap::new(), github: BTreeMap::new(), catalog_loading: true,
                catalog_error: None, installing: false, cancel_requested: false, progress: ProgressState::default(), outcome: Outcome::None }
+    }
+
+    /// Начальная настройка универсального окна: выбрать стартовый набор и
+    /// запомнить стартовые папки всех наборов.
+    pub fn activate_bundle(&mut self, profile: &str, dirs: BTreeMap<String, String>) {
+        let profile = if profile == "base" { "plc" } else { profile };
+        self.bundle_dirs = dirs;
+        let dir = self.bundle_dirs.get(profile).cloned().unwrap_or_else(|| self.default_dir.clone());
+        self.apply_bundle(profile, &dir);
+    }
+
+    /// Переключить комплекс в одном окне. Возвращает новую папку установки
+    /// либо None, если идёт установка/проверка каталога или набор тот же.
+    pub fn switch_bundle(&mut self, profile: &str) -> Option<String> {
+        let profile = if profile == "base" { "plc" } else { profile };
+        if self.installing || self.catalog_loading || self.bundle_profile == profile || !crate::model::BUNDLE_PROFILES.contains(&profile) {
+            return None;
+        }
+        self.bundle_dirs.insert(self.bundle_profile.clone(), self.install_dir.clone());
+        let dir = self.bundle_dirs.get(profile).cloned().unwrap_or_else(|| self.default_dir.clone());
+        self.apply_bundle(profile, &dir);
+        Some(dir)
+    }
+
+    fn apply_bundle(&mut self, profile: &str, dir: &str) {
+        let mut active = self.full_manifest.clone();
+        active.select_bundle(profile);
+        self.manifest = active;
+        self.bundle_profile = profile.to_string();
+        self.install_dir = dir.to_string();
+        let programs = self.manifest.programs.clone();
+        self.catalog_order = (0..programs.len()).collect();
+        self.checked = programs.iter().map(|p| p.id != "SiaSetup").collect();
+        self.installed = programs.iter().map(|p| crate::worker::installed_version_for(std::path::Path::new(dir), p)).collect();
+        self.live.clear();
+        self.github.clear();
+        self.catalog_loading = true;
+        self.catalog_error = None;
+        self.self_status = None;
+        self.self_in_place_updated = false;
+        self.outcome = Outcome::None;
+        self.progress = ProgressState::default();
+        self.installed_this_run.clear();
     }
 
     pub fn overall_percent(&self) -> u32 {
@@ -294,5 +343,50 @@ mod tests {
         assert_eq!(state.checked, [true, false, true, false]);
         assert_eq!(state.installed, [Some("10.0".to_string()), None, Some("30.0".to_string()), Some("39.9".to_string())]);
         assert_eq!(state.catalog_order, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn switching_bundle_rebuilds_programs_and_keeps_each_folder() {
+        let manifest = Manifest {
+            schema: "sia.setup.manifest/1".to_string(), bundle_id: "test".to_string(),
+            store: StoreInfo { catalog_url: String::new(), schema_version: 1 },
+            default_install_dir: String::new(),
+            programs: vec![card("SiaSetup"), card("SiaBlank"), card("SiaEdit")],
+            dependencies: BTreeMap::new(),
+        };
+        let mut dirs = BTreeMap::new();
+        dirs.insert("plc".to_string(), r"C:\packs\plc".to_string());
+        dirs.insert("sys".to_string(), r"C:\packs\sys".to_string());
+        dirs.insert("user".to_string(), r"C:\packs\user".to_string());
+        dirs.insert("siadesk".to_string(), r"C:\packs\desk".to_string());
+        let mut state = AppState::new(manifest, r"C:\packs\generic".to_string());
+        state.activate_bundle("sys", dirs);
+        let ids = |s: &AppState| s.manifest.programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&state), ["SiaSetup", "SiaBlank"]);
+        assert_eq!(state.install_dir, r"C:\packs\sys");
+
+        // Каталог ещё грузится: переключать набор нельзя.
+        assert!(state.switch_bundle("user").is_none());
+        state.catalog_loading = false;
+        state.live.insert("SiaSetup".to_string(), live("9.9"));
+        state.github.insert("SiaSetup".to_string(), github("9.9"));
+        state.install_dir = r"C:\my\custom-system-dir".to_string();
+
+        assert_eq!(state.switch_bundle("user").as_deref(), Some(r"C:\packs\user"));
+        assert_eq!(ids(&state), ["SiaSetup", "SiaEdit"]);
+        assert_eq!(state.install_dir, r"C:\packs\user");
+        assert_eq!(state.bundle_dirs["sys"], r"C:\my\custom-system-dir");
+        assert!(state.live.is_empty() && state.github.is_empty(), "каталог старого набора не должен показываться новому");
+        assert!(state.catalog_loading);
+        assert_eq!(state.checked, [false, true], "SiaSetup на первой строке, остальные отмечены");
+
+        state.catalog_loading = false;
+        assert_eq!(state.switch_bundle("sys").as_deref(), Some(r"C:\my\custom-system-dir"));
+        assert_eq!(ids(&state), ["SiaSetup", "SiaBlank"]);
+        assert_eq!(state.bundle_dirs["user"], r"C:\packs\user");
+        assert!(state.switch_bundle("base").is_none(), "base — алиас plc, но переключение по нему в интерфейсе не предлагается");
+        state.catalog_loading = false;
+        assert_eq!(state.switch_bundle("base").as_deref(), Some(r"C:\packs\plc"));
+        assert!(state.manifest.programs.iter().all(|p| p.id == "SiaSetup"), "plc-набор без SiaPLC-программ содержит только сам установщик");
     }
 }

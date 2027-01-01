@@ -44,11 +44,13 @@ const ID_BTN_LOG: i32 = 117;
 const ID_BTN_CLEAR: i32 = 118;
 const ID_BTN_SELECT_ALL: i32 = 119;
 const ID_BTN_CHECK: i32 = 120;
+const ID_BUNDLE_LABEL: i32 = 121;
+const ID_BUNDLE: i32 = 122;
 const ID_LOG_TITLE: i32 = 201;
 const ID_LOG_HINT: i32 = 202;
 const ID_LOG_TEXT: i32 = 203;
 const ID_LOG_REFRESH: i32 = 204;
-const LIST_TOP: i32 = 132;
+const LIST_TOP: i32 = 178;
 
 const IDC_EDIT_MSG: u32 = 0x0143;
 const IDC_SET_MSG: u32 = 0x014E;
@@ -283,8 +285,59 @@ fn create_child(parent: HWND, class: &str, text: &str, style: u32, exstyle: u32,
     Ok(hc)
 }
 
+/// Заполнить выпадающий список наборов над таблицей программ.
+fn fill_bundle_combo(hwnd: HWND, lang_now: Lang, profile: &str) {
+    let combo = ctrl(hwnd, ID_BUNDLE);
+    if combo.is_null() { return; }
+    unsafe {
+        SendMessageW(combo, 0x014B, 0, 0); // CB_RESETCONTENT
+        let mut selected = 0usize;
+        for (i, p) in crate::model::BUNDLE_PROFILES.iter().enumerate() {
+            let mut text = wide(lang::bundle_title(lang_now, p));
+            SendMessageW(combo, 0x0143, 0, text.as_mut_ptr() as LPARAM); // CB_ADDSTRING
+            if *p == profile { selected = i; }
+        }
+        SendMessageW(combo, 0x014E, selected, 0); // CB_SETCURSEL
+    }
+}
+
+/// Полностью заново нарисовать строки активного набора: при смене набора
+/// меняется и число программ, и зависимости, и их состояние установки.
+fn fill_program_rows(hwnd: HWND, lang_now: Lang) {
+    let (programs, installed) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.manifest.programs.clone(), s.installed.clone())
+    };
+    let list = ctrl(hwnd, ID_LIST);
+    unsafe { SendMessageW(list, LVM_DELETEALLITEMS, 0, 0); }
+    for (row, p) in programs.iter().enumerate() {
+        let mut first = wide(&p.display_name());
+        let mut item = LVITEMW { mask: LVIF_TEXT, iItem: row as i32, iSubItem: 0, pszText: first.as_mut_ptr(), cchTextMax: 0, ..Default::default() };
+        unsafe { SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut LVITEMW as LPARAM); }
+        set_subitem(list, row as i32, 1, &lang::summary(lang_now, &p.id, &p.summary));
+        set_subitem(list, row as i32, 2, &p.stack);
+        set_subitem(list, row as i32, 3, &p.snapshot.version);
+        set_subitem(list, row as i32, 4, "…");
+        set_subitem(list, row as i32, 5, "");
+        let installed_text = installed.get(row).cloned().flatten().map(|v| worker::short_version(&v)).unwrap_or_else(|| "—".to_string());
+        set_subitem(list, row as i32, 6, &installed_text);
+        set_subitem(list, row as i32, 7, &lang::maturity(lang_now, &p.maturity));
+    }
+    // Системные runtime-компоненты — часть таблицы, но без отдельной галочки:
+    // они ставятся автоматически по зависимостям отмеченных программ.
+    let dep_count = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).manifest.dependencies.len() };
+    if dep_count > 0 {
+        let row = programs.len();
+        let mut label = wide(lang::dependencies_label(lang_now));
+        let mut item = LVITEMW { mask: LVIF_TEXT, iItem: row as i32, iSubItem: 0, pszText: label.as_mut_ptr(), cchTextMax: 0, ..Default::default() };
+        unsafe { SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut LVITEMW as LPARAM); }
+    }
+    update_maturity_tooltips(hwnd, lang_now);
+    unsafe { InvalidateRect(list, std::ptr::null(), 0); }
+}
+
 fn build_controls(hwnd: HWND) -> Result<(), String> {
-    let (programs, lang_now, default_dir, installed_versions, bundle_profile) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.lang, s.default_dir.clone(), s.installed.clone(), s.bundle_profile.clone()) };
+    let (lang_now, bundle_dir, bundle_profile) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.lang, s.install_dir.clone(), s.bundle_profile.clone()) };
     let tr = lang::t(lang_now); let g = gdi();
     let w = px(1502);
     unsafe {
@@ -305,6 +358,10 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = create_child(hwnd, "BUTTON", tr.deselect_all, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CLEAR, g.body, px(24), px(92), px(184), px(32))?;
     let _ = create_child(hwnd, "BUTTON", tr.select_all, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_SELECT_ALL, g.body, px(216), px(92), px(144), px(32))?;
     let _ = create_child(hwnd, "BUTTON", tr.check_updates, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CHECK, g.body, px(368), px(92), px(368), px(32))?;
+    // Над списком программ — собственный список наборов одного SiaSetup.exe.
+    let _ = create_child(hwnd, "STATIC", tr.bundle_label, WS_CHILD | WS_VISIBLE, 0, ID_BUNDLE_LABEL, g.body, px(24), px(133), px(158), px(28))?;
+    let _ = create_child(hwnd, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, ID_BUNDLE, g.body, px(186), px(128), px(700), px(300))?;
+    fill_bundle_combo(hwnd, lang_now, &bundle_profile);
     let list = create_child(hwnd, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE, ID_LIST, g.body, px(24), px(LIST_TOP), w - px(48), px(380))?;
     unsafe {
         // Чекбоксы рисует сама программа в NM_CUSTOMDRAW: так они крупные и строго по верхнему краю строки.
@@ -323,32 +380,9 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
         if !header.is_null() { SendMessageW(header, WM_SETFONT, g.tiny as usize, 1); }
     }
-    for (row, p) in programs.iter().enumerate() {
-        let mut first = wide(&p.display_name());
-        let mut item = LVITEMW { mask: LVIF_TEXT, iItem: row as i32, iSubItem: 0, pszText: first.as_mut_ptr(), cchTextMax: 0, ..Default::default() };
-        unsafe { SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut LVITEMW as LPARAM); }
-        set_subitem(list, row as i32, 1, &lang::summary(lang_now, &p.id, &p.summary));
-        set_subitem(list, row as i32, 2, &p.stack);
-        set_subitem(list, row as i32, 3, &p.snapshot.version);
-        set_subitem(list, row as i32, 4, "…");
-        set_subitem(list, row as i32, 5, "");
-        let installed_text = installed_versions.get(row).cloned().flatten().map(|v| worker::short_version(&v)).unwrap_or_else(|| "—".to_string());
-        set_subitem(list, row as i32, 6, &installed_text);
-        set_subitem(list, row as i32, 7, &lang::maturity(lang_now, &p.maturity));
-        let _ = p.recommended;
-    }
-    // Системные runtime-компоненты — часть таблицы, но без отдельной галочки:
-    // они ставятся автоматически по зависимостям отмеченных программ.
-    let dep_count = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).manifest.dependencies.len() };
-    if dep_count > 0 {
-        let row = programs.len();
-        let mut label = wide(lang::dependencies_label(lang_now));
-        let mut item = LVITEMW { mask: LVIF_TEXT, iItem: row as i32, iSubItem: 0, pszText: label.as_mut_ptr(), cchTextMax: 0, ..Default::default() };
-        unsafe { SendMessageW(list, LVM_INSERTITEMW, 0, &mut item as *mut LVITEMW as LPARAM); }
-    }
-    update_maturity_tooltips(hwnd, lang_now);
+    fill_program_rows(hwnd, lang_now);
     let _ = create_child(hwnd, "STATIC", tr.folder, WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32, 0, ID_PATH_LABEL, g.body, px(24), px(538), px(178), px(28))?;
-    let edit = create_child(hwnd, "EDIT", &default_dir, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | 0x0080, 0, ID_EDIT_PATH, g.body, px(206), px(532), w - px(430), px(34))?;
+    let edit = create_child(hwnd, "EDIT", &bundle_dir, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | 0x0080, 0, ID_EDIT_PATH, g.body, px(206), px(532), w - px(430), px(34))?;
     let _ = edit;
     let _ = create_child(hwnd, "BUTTON", tr.change, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CHANGE, g.body, w - px(214), px(532), px(190), px(34))?;
     let _ = create_child(hwnd, "BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ID_BTN_INSTALL, g.bold, px(24), px(590), px(280), px(46))?;
@@ -424,6 +458,8 @@ fn apply_smart_defaults(hwnd: HWND) {
     let (logs, summaries, installed_texts) = {
         let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         s.install_dir = path;
+        let (saved_profile, saved_dir) = (s.bundle_profile.clone(), s.install_dir.clone());
+        s.bundle_dirs.insert(saved_profile, saved_dir);
         let old_installed = s.installed.clone();
         let old_checked = s.checked.clone();
         let programs = s.manifest.programs.clone();
@@ -524,6 +560,8 @@ fn layout(hwnd: HWND) -> Result<(), String> {
         MoveWindow(ctrl(hwnd, ID_BTN_CLEAR), m, px(92), px(184), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_SELECT_ALL), m + px(192), px(92), px(144), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_CHECK), m + px(344), px(92), px(368), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_BUNDLE_LABEL), m, px(133), px(156), px(28), 1);
+        MoveWindow(ctrl(hwnd, ID_BUNDLE), m + px(160), px(128), px(700).min(w - 2 * m - px(160)), px(300), 1);
         MoveWindow(ctrl(hwnd, ID_PATH_LABEL), m, folder_y + px(4), px(180), px(26), 1);
         MoveWindow(ctrl(hwnd, ID_EDIT_PATH), m + px(184), folder_y, w - m - px(184) - px(214), px(34), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_CHANGE), w - m - px(196), folder_y, px(196), px(34), 1);
@@ -652,6 +690,7 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         EnableWindow(ctrl(hwnd, ID_LIST), (!installing) as i32);
         EnableWindow(ctrl(hwnd, ID_EDIT_PATH), (!installing) as i32);
         EnableWindow(ctrl(hwnd, ID_BTN_CHANGE), (!installing) as i32);
+        EnableWindow(ctrl(hwnd, ID_BUNDLE), (!installing && !catalog_loading) as i32);
         let catalog_commands = (!installing && !catalog_loading) as i32;
         EnableWindow(ctrl(hwnd, ID_BTN_CLEAR), catalog_commands);
         EnableWindow(ctrl(hwnd, ID_BTN_SELECT_ALL), catalog_commands);
@@ -723,6 +762,11 @@ fn catalog_row_versions(s: &AppState, p: &crate::model::ProgramCard) -> (String,
 fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     let tr = lang::t(lang_now);
     set_text(ctrl(hwnd, ID_SUBTITLE), tr.subtitle);
+    set_text(ctrl(hwnd, ID_BUNDLE_LABEL), tr.bundle_label);
+    {
+        let profile = crate::shared().lock().unwrap_or_else(|e| e.into_inner()).bundle_profile.clone();
+        fill_bundle_combo(hwnd, lang_now, &profile);
+    }
     set_text(ctrl(hwnd, ID_PATH_LABEL), tr.folder);
     set_text(ctrl(hwnd, ID_BTN_CHANGE), tr.change);
     set_text(ctrl(hwnd, ID_BTN_CLEAR), tr.deselect_all);
@@ -866,6 +910,44 @@ fn on_language_change(hwnd: HWND) {
     { let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.lang = new_lang; }
     crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбран язык интерфейса {new_lang:?}"));
     refresh_language_texts(hwnd, new_lang);
+}
+
+/// Пользователь выбрал другой набор в списке над программами. Пока идёт
+/// установка или загрузка каталога, переключение не выполняется. Иначе
+/// запоминаем папку прежнего набора, берём сохранённую папку нового,
+/// пересобираем строки и заново загружаем для него каталог и GitHub.
+fn on_bundle_change(hwnd: HWND) {
+    let combo = ctrl(hwnd, ID_BUNDLE);
+    let sel = unsafe { SendMessageW(combo, 0x0147, 0, 0) } as i32; // CB_GETCURSEL
+    let Some(profile) = crate::model::BUNDLE_PROFILES.get(sel as usize).copied() else { return; };
+    let (current, lang_now, blocked) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.bundle_profile.clone(), s.lang, s.installing || s.catalog_loading || s.bundle_profile == profile)
+    };
+    if blocked {
+        fill_bundle_combo(hwnd, lang_now, &current);
+        return;
+    }
+    let typed = get_text(ctrl(hwnd, ID_EDIT_PATH)).trim().to_string();
+    let switched = {
+        let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        if !typed.is_empty() {
+            s.bundle_dirs.insert(current.clone(), typed.clone());
+            s.install_dir = typed;
+        }
+        let old_dir = s.install_dir.clone();
+        s.switch_bundle(profile).map(|new_dir| (old_dir, new_dir, profile.to_string()))
+    };
+    let Some((old_dir, new_dir, active)) = switched else {
+        fill_bundle_combo(hwnd, lang_now, &current);
+        return;
+    };
+    crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбран набор {active}; папка прежнего набора \"{old_dir}\" сохранена, папка нового \"{new_dir}\""));
+    set_text(ctrl(hwnd, ID_EDIT_PATH), &new_dir);
+    fill_program_rows(hwnd, lang_now);
+    refresh_language_texts(hwnd, lang_now);
+    refresh_ui(hwnd, true);
+    worker::start_catalog(hwnd as isize);
 }
 
 fn reload_catalog(hwnd: HWND, action: &str) {
@@ -1590,6 +1672,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             else if id == ID_BTN_CHECK && code == BN_CLICKED { check_updates(hwnd); 0 }
             else if id == ID_BTN_LOG && code == BN_CLICKED { open_log_window(hwnd); 0 }
             else if id == ID_LANG && code == CBN_SELCHANGE { on_language_change(hwnd); 0 }
+            else if id == ID_BUNDLE && code == CBN_SELCHANGE { on_bundle_change(hwnd); 0 }
             else { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_NOTIFY => {
