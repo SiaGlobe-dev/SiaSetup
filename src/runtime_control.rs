@@ -98,17 +98,7 @@ fn target_pids(processes: &[(u32, u32, String)], exe_path: &Path) -> Vec<u32> {
     let Some(exe_name) = exe_path.file_name().and_then(|s| s.to_str()) else { return Vec::new(); };
     let wanted = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
     let wanted_text = wanted.to_string_lossy().to_ascii_lowercase();
-    let current = std::process::id();
-    let mut parents = HashMap::new();
-    for (pid, parent, name) in processes {
-        parents.insert(*pid, *parent);
-        let _ = name;
-    }
-    let mut protected = HashSet::new();
-    let mut cursor = current;
-    while cursor != 0 && protected.insert(cursor) {
-        cursor = *parents.get(&cursor).unwrap_or(&0);
-    }
+    let protected = protected_pids(processes);
     let mut targets: HashSet<u32> = processes
         .iter()
         .filter(|(pid, _, name)| {
@@ -124,19 +114,79 @@ fn target_pids(processes: &[(u32, u32, String)], exe_path: &Path) -> Vec<u32> {
         })
         .map(|(pid, _, _)| *pid)
         .collect();
+    targets.extend(descendant_pids(processes, &targets, &protected));
+    targets.into_iter().collect()
+}
+
+/// PID дерева SiaSetup: установщик никогда не должен завершить сам себя
+/// или собственного родителя, даже если имя образа совпало.
+fn protected_pids(processes: &[(u32, u32, String)]) -> HashSet<u32> {
+    let current = std::process::id();
+    let mut parents = HashMap::new();
+    for (pid, parent, name) in processes {
+        let _ = name;
+        parents.insert(*pid, *parent);
+    }
+    let mut protected = HashSet::new();
+    let mut cursor = current;
+    while cursor != 0 && protected.insert(cursor) {
+        cursor = *parents.get(&cursor).unwrap_or(&0);
+    }
+    protected
+}
+
+fn descendant_pids(processes: &[(u32, u32, String)], roots: &HashSet<u32>, protected: &HashSet<u32>) -> HashSet<u32> {
+    let mut extra = HashSet::new();
     // SiaUpdater завершал и дочерние процессы цели: они тоже могут держать файлы.
     loop {
-        let before = targets.len();
+        let before = extra.len();
         for (pid, parent, _) in processes {
-            if !protected.contains(pid) && targets.contains(parent) {
-                targets.insert(*pid);
+            if !protected.contains(pid) && (roots.contains(parent) || extra.contains(parent)) {
+                extra.insert(*pid);
             }
         }
-        if targets.len() == before {
+        if extra.len() == before {
             break;
         }
     }
-    targets.into_iter().collect()
+    extra
+}
+
+/// Одноимённые процессы-кандидаты с их фактическими путями. Нужны для
+/// диагностики и резервного захвата, когда точное сравнение пути не сработало,
+/// а целевой exe при этом заблокирован работающей программой.
+fn same_image_name_candidates(exe_path: &Path, processes: &[(u32, u32, String)]) -> Vec<(u32, Option<PathBuf>)> {
+    let Some(exe_name) = exe_path.file_name().and_then(|s| s.to_str()) else { return Vec::new(); };
+    let protected = protected_pids(processes);
+    processes
+        .iter()
+        .filter(|(pid, _, name)| !protected.contains(pid) && name.eq_ignore_ascii_case(exe_name))
+        .map(|(pid, _, _)| (*pid, process_image_path(*pid)))
+        .collect()
+}
+
+fn running_same_name_pids(exe_path: &Path) -> Vec<u32> {
+    let processes = snapshot_processes();
+    let mut result: Vec<u32> = same_image_name_candidates(exe_path, &processes).into_iter().map(|(pid, _)| pid).collect();
+    let protected = protected_pids(&processes);
+    let roots: HashSet<u32> = result.iter().copied().collect();
+    result.extend(descendant_pids(&processes, &roots, &protected).into_iter().filter(|pid| !roots.contains(pid)));
+    result.sort_unstable();
+    result.dedup();
+    result
+}
+
+/// Проверка занятости целевого exe без изменения файла: запущенный образ
+/// Windows не отдаёт на запись, а свободный установочный файл открывается.
+fn target_write_error(exe_path: &Path) -> Option<io::Error> {
+    match fs::OpenOptions::new().write(true).open(exe_path) {
+        Ok(file) => { drop(file); None }
+        Err(e) => Some(e),
+    }
+}
+
+fn is_busy_file_error(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33))
 }
 
 fn running_program_pids(exe_path: &Path) -> Vec<u32> {
@@ -169,15 +219,17 @@ unsafe extern "system" fn collect_top_window(hwnd: HWND, lparam: LPARAM) -> i32 
 /// Каждый шаг, PID, HANDLE, код Win32 и итог пишутся в основной журнал. Это
 /// позволяет отличить «у программы не было окна», «она проигнорировала
 /// WM_CLOSE» и «Windows не дала завершить процесс из-за прав».
-fn kill_program(exe_path: &Path) -> Result<u32, String> {
-    let first = running_program_pids(exe_path);
+fn kill_program(exe_path: &Path, by_image_name: bool) -> Result<u32, String> {
+    let discover = || if by_image_name { running_same_name_pids(exe_path) } else { running_program_pids(exe_path) };
+    let discovery = if by_image_name { "резерв по имени образа" } else { "точный путь exe" };
+    let first = discover();
     if first.is_empty() {
-        crate::log_line(&format!("ОСТАНОВКА: {} — процессов не найдено, закрывать нечего", exe_path.display()));
+        crate::log_line(&format!("ОСТАНОВКА: {} — процессов не найдено ({discovery}), закрывать нечего", exe_path.display()));
         return Ok(0);
     }
     let first_text = pid_list(&first);
     crate::log_line(&format!(
-        "ОСТАНОВКА: {} — найдено PID: {first_text}; способ 1/2 — штатное закрытие окон через WM_CLOSE, ждать до 3 с",
+        "ОСТАНОВКА: {} — найдено PID: {first_text} ({discovery}); способ 1/3 — штатное закрытие окон через WM_CLOSE, ждать до 3 с",
         exe_path.display()
     ));
 
@@ -189,10 +241,10 @@ fn kill_program(exe_path: &Path) -> Result<u32, String> {
 
     let mut posted = 0u32;
     if windows.is_empty() {
-        crate::log_line(&format!("ОСТАНОВКА: {} — способ 1/2: у целевых PID {first_text} нет окон верхнего уровня для WM_CLOSE", exe_path.display()));
+        crate::log_line(&format!("ОСТАНОВКА: {} — способ 1/3: у целевых PID {first_text} нет окон верхнего уровня для WM_CLOSE", exe_path.display()));
     } else {
         crate::log_line(&format!(
-            "ОСТАНОВКА: {} — способ 1/2: найдено окон верхнего уровня: {}; отправляю WM_CLOSE",
+            "ОСТАНОВКА: {} — способ 1/3: найдено окон верхнего уровня: {}; отправляю WM_CLOSE",
             exe_path.display(), windows.len()
         ));
         for (pid, hwnd) in &windows {
@@ -200,13 +252,13 @@ fn kill_program(exe_path: &Path) -> Result<u32, String> {
             if ok != 0 {
                 posted += 1;
                 crate::log_line(&format!(
-                    "ОСТАНОВКА: способ 1/2 — PID {pid}, окно 0x{:X}: WM_CLOSE отправлено",
+                    "ОСТАНОВКА: способ 1/3 — PID {pid}, окно 0x{:X}: WM_CLOSE отправлено",
                     *hwnd as usize
                 ));
             } else {
                 let code = unsafe { GetLastError() };
                 crate::log_line(&format!(
-                    "ОСТАНОВКА: способ 1/2 — PID {pid}, окно 0x{:X}: PostMessage(WM_CLOSE) НЕ УДАЛОСЬ: {}",
+                    "ОСТАНОВКА: способ 1/3 — PID {pid}, окно 0x{:X}: PostMessage(WM_CLOSE) НЕ УДАЛОСЬ: {}",
                     *hwnd as usize, win32_error(code)
                 ));
             }
@@ -215,17 +267,17 @@ fn kill_program(exe_path: &Path) -> Result<u32, String> {
     if posted > 0 {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
-            let left = running_program_pids(exe_path);
+            let left = discover();
             if left.is_empty() {
                 crate::log_line(&format!(
-                    "ОСТАНОВКА: {} — способ 1/2 (WM_CLOSE) сработал: {} процесс(а/ов) штатно завершились",
+                    "ОСТАНОВКА: {} — способ 1/3 (WM_CLOSE) сработал: {} процесс(а/ов) штатно завершились",
                     exe_path.display(), first.len()
                 ));
                 return Ok(first.len() as u32);
             }
             if Instant::now() >= until {
                 crate::log_line(&format!(
-                    "ОСТАНОВКА: {} — способ 1/2 (WM_CLOSE) не завершил работу за 3 с; остались PID: {}",
+                    "ОСТАНОВКА: {} — способ 1/3 (WM_CLOSE) не завершил работу за 3 с; остались PID: {}",
                     exe_path.display(), pid_list(&left)
                 ));
                 break;
@@ -233,10 +285,10 @@ fn kill_program(exe_path: &Path) -> Result<u32, String> {
             std::thread::sleep(Duration::from_millis(100));
         }
     } else if !windows.is_empty() {
-        crate::log_line(&format!("ОСТАНОВКА: {} — способ 1/2: ни одно окно не приняло WM_CLOSE", exe_path.display()));
+        crate::log_line(&format!("ОСТАНОВКА: {} — способ 1/3: ни одно окно не приняло WM_CLOSE", exe_path.display()));
     }
 
-    let left = running_program_pids(exe_path);
+    let left = discover();
     if left.is_empty() {
         crate::log_line(&format!("ОСТАНОВКА: {} — процессы завершились до принудительного шага", exe_path.display()));
         return Ok(first.len() as u32);
@@ -244,7 +296,7 @@ fn kill_program(exe_path: &Path) -> Result<u32, String> {
     let left_text = pid_list(&left);
     let force_targets = left.len();
     crate::log_line(&format!(
-        "ОСТАНОВКА: {} — способ 2/2: TerminateProcess для оставшихся PID {left_text}; вызываю OpenProcess(PROCESS_TERMINATE) по каждому",
+        "ОСТАНОВКА: {} — способ 2/3: TerminateProcess для оставшихся PID {left_text}; вызываю OpenProcess(PROCESS_TERMINATE) по каждому",
         exe_path.display()
     ));
     let mut accepted = 0u32;
@@ -253,42 +305,84 @@ fn kill_program(exe_path: &Path) -> Result<u32, String> {
         if handle.is_null() {
             let code = unsafe { GetLastError() };
             crate::log_line(&format!(
-                "ОСТАНОВКА: способ 2/2 — PID {pid}: OpenProcess(PROCESS_TERMINATE) НЕ УДАЛОСЬ: {}; процесс не завершён этим способом",
+                "ОСТАНОВКА: способ 2/3 — PID {pid}: OpenProcess(PROCESS_TERMINATE) НЕ УДАЛОСЬ: {}; процесс не завершён этим способом",
                 win32_error(code)
             ));
             continue;
         }
-        crate::log_line(&format!("ОСТАНОВКА: способ 2/2 — PID {pid}: OpenProcess успешно, HANDLE=0x{:X}", handle as usize));
+        crate::log_line(&format!("ОСТАНОВКА: способ 2/3 — PID {pid}: OpenProcess успешно, HANDLE=0x{:X}", handle as usize));
         let ok = unsafe { TerminateProcess(handle, 1) };
         if ok != 0 {
             accepted += 1;
-            crate::log_line(&format!("ОСТАНОВКА: способ 2/2 — PID {pid}: TerminateProcess принят Windows (код завершения 1)"));
+            crate::log_line(&format!("ОСТАНОВКА: способ 2/3 — PID {pid}: TerminateProcess принят Windows (код завершения 1)"));
         } else {
             let code = unsafe { GetLastError() };
-            crate::log_line(&format!("ОСТАНОВКА: способ 2/2 — PID {pid}: TerminateProcess НЕ УДАЛОСЬ: {}", win32_error(code)));
+            crate::log_line(&format!("ОСТАНОВКА: способ 2/3 — PID {pid}: TerminateProcess НЕ УДАЛОСЬ: {}", win32_error(code)));
         }
         unsafe { CloseHandle(handle) };
     }
     let until = Instant::now() + Duration::from_secs(10);
     loop {
-        let left = running_program_pids(exe_path);
+        let left = discover();
         if left.is_empty() {
             crate::log_line(&format!(
-                "ОСТАНОВКА: {} — способ 2/2 (TerminateProcess) сработал: принято {accepted} из {force_targets} PID; процессов не осталось, файлы можно заменять",
+                "ОСТАНОВКА: {} — способ 2/3 (TerminateProcess) сработал: принято {accepted} из {force_targets} PID; процессов не осталось, файлы можно заменять",
+                exe_path.display()
+            ));
+            return Ok(first.len() as u32);
+        }
+        if Instant::now() >= until { break; }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // Последний рубеж — штатный taskkill Windows по имени образа. Он не
+    // зависит от прав открытия чужого HANDLE и умеет завершать дерево /T.
+    let left_text = pid_list(&discover());
+    crate::log_line(&format!(
+        "ОСТАНОВКА: {} — способ 3/3: после WM_CLOSE и TerminateProcess остались PID {left_text}; применяю taskkill.exe /F /T /IM по имени образа",
+        exe_path.display()
+    ));
+    let taskkill_error = taskkill_by_image_name(exe_path).err();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = discover();
+        if left.is_empty() {
+            crate::log_line(&format!(
+                "ОСТАНОВКА: {} — способ 3/3 (taskkill /F /T по имени образа) сработал: процессов не осталось, файлы можно заменять",
                 exe_path.display()
             ));
             return Ok(first.len() as u32);
         }
         if Instant::now() >= until {
             let message = format!(
-                "не удалось закрыть {} (остались PID: {}). Способ 1/2: WM_CLOSE не завершил программу; способ 2/2: TerminateProcess принят для {accepted} PID. Возможно, программа запущена с более высокими правами — закройте её вручную или запустите SiaSetup от имени администратора",
-                exe_path.display(), pid_list(&left)
+                "не удалось закрыть {} (остались PID: {}). WM_CLOSE не завершил программу; TerminateProcess принят для {accepted} из {force_targets} PID; taskkill по имени образа: {}. Запустите SiaSetup от имени администратора или завершите процесс вручную",
+                exe_path.display(), pid_list(&left), taskkill_error.as_deref().unwrap_or("команда выполнена, но процессы ещё живы")
             );
             crate::log_line(&format!("ОСТАНОВКА: НЕ УДАЛОСЬ — {message}"));
             return Err(message);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Крайний способ Windows: `taskkill.exe /F /T /IM <имя образа>`. Завершает
+/// одноимённые процессы и их дерево; после вызова kill_program обязательно
+/// проверяет, что PID действительно исчезли, а не доверяет одному коду выхода.
+fn taskkill_by_image_name(exe_path: &Path) -> Result<(), String> {
+    let Some(name) = exe_path.file_name().and_then(|s| s.to_str()) else {
+        return Err(format!("не выделить имя образа из {}", exe_path.display()));
+    };
+    let output = Command::new("taskkill.exe")
+        .args(["/F", "/T", "/IM", name])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("taskkill.exe /F /T /IM {name} не запустился: {e}"))?;
+    let code = output.status.code().unwrap_or(-1);
+    let clean = |bytes: &[u8]| String::from_utf8_lossy(bytes).split_whitespace().collect::<Vec<_>>().join(" ");
+    let tail = format!("код {code}; stdout: {}; stderr: {}", clean(&output.stdout), clean(&output.stderr));
+    crate::log_line(&format!("ОСТАНОВКА: taskkill.exe /F /T /IM {name} — {tail}"));
+    if output.status.success() { Ok(()) } else { Err(tail) }
 }
 
 fn image_path_exe(raw: &str) -> String {
@@ -492,6 +586,25 @@ pub fn needs_elevation(exe_path: &Path, target_dir: &Path) -> Option<String> {
     if !directory_writable(target_dir) {
         return Some(format!("текущему пользователю недоступна запись в {}", target_dir.display()));
     }
+    // Обычная программа в пользовательской папке не требует UAC. Но если она
+    // запущена с повышенными правами, TerminateProcess/taskkill без UAC получат
+    // отказ, хотя каталог доступен на запись. Видим это заранее и сразу
+    // перезапускаем установку с правами администратора.
+    if !is_elevated() && target_write_error(exe_path).as_ref().is_some_and(is_busy_file_error) {
+        let processes = snapshot_processes();
+        let mut pids = target_pids(&processes, exe_path);
+        if pids.is_empty() {
+            pids = same_image_name_candidates(exe_path, &processes).into_iter().map(|(pid, _)| pid).collect();
+        }
+        for pid in pids {
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if handle.is_null() {
+                let code = unsafe { GetLastError() };
+                return Some(format!("запущенный процесс PID {pid} не разрешает завершение (код Win32 {code}) — нужны права администратора"));
+            }
+            unsafe { CloseHandle(handle) };
+        }
+    }
     None
 }
 
@@ -520,14 +633,59 @@ impl TargetControl {
                 }
             }
         }
-        let pids = running_program_pids(exe_path);
+        let processes = snapshot_processes();
+        let mut pids = target_pids(&processes, exe_path);
+        let mut by_image_name = false;
+        if pids.is_empty() {
+            let candidates = same_image_name_candidates(exe_path, &processes);
+            let write_error = target_write_error(exe_path);
+            if !candidates.is_empty() {
+                let paths = candidates.iter().map(|(pid, path)| {
+                    let path_text = path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "<путь не получен: нет прав или процесс уже завершился>".to_string());
+                    format!("PID {pid}: {path_text}")
+                }).collect::<Vec<_>>().join("; ");
+                crate::log_line(&format!(
+                    "ОСТАНОВКА: {} — точное совпадение пути не дало PID; одноимённые процессы с других/нечитаемых путей: {paths}",
+                    exe_path.display()
+                ));
+                if write_error.as_ref().is_some_and(is_busy_file_error) {
+                    let roots: HashSet<u32> = candidates.iter().map(|(pid, _)| *pid).collect();
+                    let protected = protected_pids(&processes);
+                    let descendants = descendant_pids(&processes, &roots, &protected);
+                    pids = roots.union(&descendants).copied().collect();
+                    pids.sort_unstable();
+                    by_image_name = true;
+                    crate::log_line(&format!(
+                        "ОСТАНОВКА: {} — целевой exe занят ({}); включаю резервный захват по имени образа: PID {}",
+                        exe_path.display(), write_error.as_ref().map(|e| e.to_string()).unwrap_or_default(), pid_list(&pids)
+                    ));
+                } else if let Some(err) = &write_error {
+                    crate::log_line(&format!(
+                        "ОСТАНОВКА: {} — целевой exe не открывается на запись ({err}), но это не ошибка занятости; одноимённые процессы не трогаю",
+                        exe_path.display()
+                    ));
+                } else {
+                    crate::log_line(&format!(
+                        "ОСТАНОВКА: {} — целевой exe доступен на запись; одноимённые процессы из других папок не трогаю",
+                        exe_path.display()
+                    ));
+                }
+            } else if let Some(err) = &write_error {
+                if is_busy_file_error(err) {
+                    crate::log_line(&format!(
+                        "ОСТАНОВКА: {} — процессов с таким именем нет, но целевой exe занят ({err}); владелец блокировки не является одноимённым процессом — проверьте антивирус, синхронизацию или другую программу",
+                        exe_path.display()
+                    ));
+                }
+            }
+        }
         let program_was_running = !pids.is_empty();
         if program_was_running {
             crate::log_line(&format!(
-                "ОСТАНОВКА: {} — найдено процессов: {}, PID {}; завершаю перед заменой файлов",
-                exe_path.display(), pids.len(), pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+                "ОСТАНОВКА: {} — найдено процессов: {}, PID {} ({}); завершаю перед заменой файлов",
+                exe_path.display(), pids.len(), pid_list(&pids), if by_image_name { "резерв по имени образа" } else { "точный путь" }
             ));
-            if let Err(e) = kill_program(exe_path) {
+            if let Err(e) = kill_program(exe_path, by_image_name) {
                 if service_was_running {
                     if let Some(name) = &service {
                         if let Err(restart_error) = start_service(name) {
@@ -539,7 +697,7 @@ impl TargetControl {
             }
         } else {
             crate::log_line(&format!(
-                "ОСТАНОВКА: {} — процессов не найдено (уже закрыта или работает службой); цель готова к замене файлов",
+                "ОСТАНОВКА: {} — процессов не найдено (уже закрыта, обслуживается службой или блокировка не связана с одноимённым exe); пробую заменить файлы",
                 exe_path.display()
             ));
         }
@@ -635,6 +793,56 @@ mod tests {
             if !handle.is_null() { unsafe { TerminateProcess(handle, 0); CloseHandle(handle); } }
         }
         std::thread::sleep(Duration::from_millis(300));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Резервный захват по имени образа: путь цели, известный установщику,
+    /// не совпал с путём живого процесса (как в отчёте SiaRadioPlayer),
+    /// но exe занят. Kill обязан завершить этот процесс и дождаться его ухода.
+    #[test]
+    fn image_name_fallback_kills_live_probe_and_releases_its_exe() {
+        let probe = std::env::var("SIASETUP_PROBE_EXE").expect("SIASETUP_PROBE_EXE не задан");
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("SiaSetup-name-fallback-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("SiaSetupRuntimeNameProbe.exe");
+        fs::copy(&probe, &target).unwrap();
+        let mut child = Command::new(&target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS).spawn().unwrap();
+        let pid = child.id();
+        let until = Instant::now() + Duration::from_secs(8);
+        while !running_same_name_pids(&target).contains(&pid) && Instant::now() < until { std::thread::sleep(Duration::from_millis(100)); }
+        assert!(running_same_name_pids(&target).contains(&pid), "тестовый процесс не появился");
+        let missing_target = dir.join("other-install").join("SiaSetupRuntimeNameProbe.exe");
+        assert!(running_program_pids(&missing_target).is_empty(), "точный путь заведомо не совпадает");
+        assert!(target_write_error(&target).as_ref().is_some_and(is_busy_file_error), "запущенный exe должен быть занят для записи");
+        let killed = kill_program(&missing_target, true).expect("резервный kill по имени образа");
+        assert_eq!(killed, 1, "должен быть завершён один найденный процесс");
+        let _ = child.wait();
+        assert!(running_same_name_pids(&target).is_empty(), "PID остался после резервного kill");
+        assert!(target_write_error(&target).is_none(), "после kill exe должен освободиться для замены");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Крайний способ Windows: taskkill /F /T /IM по имени образа.
+    #[test]
+    fn taskkill_last_resort_terminates_live_probe_by_image_name() {
+        let probe = std::env::var("SIASETUP_PROBE_EXE").expect("SIASETUP_PROBE_EXE не задан");
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("SiaSetup-taskkill-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("SiaSetupRuntimeTaskkillProbe.exe");
+        fs::copy(&probe, &target).unwrap();
+        let mut child = Command::new(&target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS).spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while running_same_name_pids(&target).is_empty() && Instant::now() < until { std::thread::sleep(Duration::from_millis(100)); }
+        assert!(!running_same_name_pids(&target).is_empty(), "тестовый процесс не запустился");
+        taskkill_by_image_name(&target).expect("taskkill /F /T /IM должен принять команду");
+        let until = Instant::now() + Duration::from_secs(8);
+        while !running_same_name_pids(&target).is_empty() && Instant::now() < until { std::thread::sleep(Duration::from_millis(100)); }
+        let _ = child.wait();
+        assert!(running_same_name_pids(&target).is_empty(), "PID остался после taskkill");
         let _ = fs::remove_dir_all(&dir);
     }
 
