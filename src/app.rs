@@ -153,21 +153,56 @@ impl AppState {
     pub fn activate_bundle(&mut self, profile: &str, dirs: BTreeMap<String, String>) {
         let profile = if profile == "base" { "plc" } else { profile };
         self.bundle_dirs = dirs;
+        if profile == crate::model::BUNDLE_NONE {
+            self.apply_pending_choice();
+            return;
+        }
         let dir = self.bundle_dirs.get(profile).cloned().unwrap_or_else(|| self.default_dir.clone());
         self.apply_bundle(profile, &dir);
     }
 
     /// Переключить комплекс в одном окне. Возвращает новую папку установки
-    /// либо None, если идёт установка/проверка каталога или набор тот же.
+    /// (пустую строку — для возврата к «Укажите комплект программ»), либо None,
+    /// если идёт установка/проверка каталога или набор тот же.
     pub fn switch_bundle(&mut self, profile: &str) -> Option<String> {
         let profile = if profile == "base" { "plc" } else { profile };
-        if self.installing || self.catalog_loading || self.bundle_profile == profile || !crate::model::BUNDLE_PROFILES.contains(&profile) {
+        let pending = profile == crate::model::BUNDLE_NONE;
+        if self.installing || self.catalog_loading || self.bundle_profile == profile
+            || (!pending && !crate::model::BUNDLE_PROFILES.contains(&profile)) {
             return None;
         }
-        self.bundle_dirs.insert(self.bundle_profile.clone(), self.install_dir.clone());
+        if self.bundle_profile != crate::model::BUNDLE_NONE && !self.install_dir.trim().is_empty() {
+            self.bundle_dirs.insert(self.bundle_profile.clone(), self.install_dir.clone());
+        }
+        if pending {
+            self.apply_pending_choice();
+            return Some(String::new());
+        }
         let dir = self.bundle_dirs.get(profile).cloned().unwrap_or_else(|| self.default_dir.clone());
         self.apply_bundle(profile, &dir);
         Some(dir)
+    }
+
+    /// Стартовое состояние без проверки и без выбранного списка. Каталог
+    /// Store/GitHub не запрашивается, пока пользователь сам не выберет набор.
+    fn apply_pending_choice(&mut self) {
+        let mut active = self.full_manifest.clone();
+        active.select_bundle(crate::model::BUNDLE_NONE);
+        self.manifest = active;
+        self.bundle_profile = crate::model::BUNDLE_NONE.to_string();
+        self.install_dir.clear();
+        self.checked.clear();
+        self.installed.clear();
+        self.catalog_order.clear();
+        self.live.clear();
+        self.github.clear();
+        self.catalog_loading = false;
+        self.catalog_error = None;
+        self.self_status = None;
+        self.self_in_place_updated = false;
+        self.outcome = Outcome::None;
+        self.progress = ProgressState::default();
+        self.installed_this_run.clear();
     }
 
     fn apply_bundle(&mut self, profile: &str, dir: &str) {
@@ -268,7 +303,7 @@ pub fn self_state(s: &AppState) -> Option<SelfState> {
 #[cfg(test)]
 mod tests {
     use super::{versions_differ, AppState};
-    use crate::model::{GitHubLookup, GitHubOffer, LiveRelease, Manifest, ProgramCard, Snapshot, StoreInfo};
+    use crate::model::{GitHubLookup, GitHubOffer, LiveRelease, Manifest, ProgramCard, Snapshot, StoreInfo, BUNDLE_NONE};
     use std::collections::BTreeMap;
 
     fn card(id: &str) -> ProgramCard {
@@ -360,8 +395,16 @@ mod tests {
         dirs.insert("user".to_string(), r"C:\packs\user".to_string());
         dirs.insert("siadesk".to_string(), r"C:\packs\desk".to_string());
         let mut state = AppState::new(manifest, r"C:\packs\generic".to_string());
-        state.activate_bundle("sys", dirs);
+        state.activate_bundle(BUNDLE_NONE, dirs.clone());
         let ids = |s: &AppState| s.manifest.programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(state.bundle_profile, BUNDLE_NONE);
+        assert!(ids(&state).is_empty());
+        assert!(state.checked.is_empty() && state.installed.is_empty() && state.catalog_order.is_empty());
+        assert!(state.live.is_empty() && state.github.is_empty());
+        assert!(state.install_dir.is_empty());
+        assert!(!state.catalog_loading, "до выбора комплекта каталог не загружается");
+        assert_eq!(state.full_manifest.programs.len(), 3, "полный манифест сохранён для будущих наборов");
+        assert_eq!(state.switch_bundle("sys").as_deref(), Some(r"C:\packs\sys"));
         assert_eq!(ids(&state), ["SiaSetup", "SiaBlank"]);
         assert_eq!(state.install_dir, r"C:\packs\sys");
 
@@ -388,5 +431,14 @@ mod tests {
         state.catalog_loading = false;
         assert_eq!(state.switch_bundle("base").as_deref(), Some(r"C:\packs\plc"));
         assert!(state.manifest.programs.iter().all(|p| p.id == "SiaSetup"), "plc-набор без SiaPLC-программ содержит только сам установщик");
+
+        state.catalog_loading = false;
+        assert_eq!(state.switch_bundle(BUNDLE_NONE).as_deref(), Some(""));
+        assert_eq!(state.bundle_profile, BUNDLE_NONE);
+        assert!(ids(&state).is_empty() && state.checked.is_empty() && state.installed.is_empty());
+        assert!(state.manifest.dependencies.is_empty() && !state.catalog_loading);
+        assert!(state.live.is_empty() && state.github.is_empty());
+        assert_eq!(state.bundle_dirs["plc"], r"C:\packs\plc");
+        assert_eq!(state.switch_bundle("plc").as_deref(), Some(r"C:\packs\plc"));
     }
 }

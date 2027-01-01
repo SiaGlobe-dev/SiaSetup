@@ -181,10 +181,11 @@ fn main() {
     }
     let dir = default_install_dir(&manifest);
     let dirs = model::initial_bundle_dirs(&dir);
-    let detected = model::detect_bundle_from_dir(&dir).unwrap_or("plc");
-    let initial_profile = explicit_profile.as_deref().unwrap_or(detected);
+    let initial_profile = explicit_profile.as_deref()
+        .or_else(|| model::detect_bundle_from_dir(&dir))
+        .unwrap_or(model::BUNDLE_NONE);
     let mut state = AppState::new(manifest, dir);
-    state.activate_bundle(initial_profile, dirs.clone());
+    state.activate_bundle(initial_profile, dirs);
     if SHARED.set(Mutex::new(state)).is_err() {
         fatal("SiaSetup уже запущен");
         return;
@@ -196,8 +197,12 @@ fn main() {
     {
         let s = shared().lock().unwrap_or_else(|e| e.into_inner());
         log_line(&format!("=== SiaSetup {} · старт PID {} · exe {} ===", env!("CARGO_PKG_VERSION"), std::process::id(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
-        let from = if explicit_profile.is_some() { "явно указан --bundle" } else if model::detect_bundle_from_dir(&s.default_dir).is_some() { "по папке запуска" } else { "по умолчанию: SiaPLC" };
-        log_line(&format!("НАБОР: запущен «{self_exe}», выбран {} ({from}); папка установки: {}", s.bundle_profile, s.install_dir));
+        let from = if explicit_profile.is_some() { "явно указан --bundle" } else { "по папке запуска" };
+        if s.bundle_profile == model::BUNDLE_NONE {
+            log_line(&format!("НАБОР: запущен «{self_exe}», комплект не выбран — в списке показано «{}»; каталог не загружается до выбора пользователя", lang::t(lang::Lang::Ru).bundle_placeholder));
+        } else {
+            log_line(&format!("НАБОР: запущен «{self_exe}», выбран {} ({from}); папка установки: {}", s.bundle_profile, s.install_dir));
+        }
         for (p, d) in &s.bundle_dirs { log_line(&format!("НАБОР: папки по умолчанию — {p}: {d}")); }
         let elevated = runtime_control::is_elevated();
         log_line(&format!("ПРАВА: SiaSetup PID {} запущен {} (повышенный токен: {})", std::process::id(),

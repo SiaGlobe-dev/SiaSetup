@@ -157,6 +157,8 @@ impl GitHubOffer {
 /// Наборы, среди которых пользователь выбирает в одном универсальном SiaSetup.exe.
 /// «base» остаётся совместимым алиасом SiaPLC и отдельной строкой не показывается.
 pub const BUNDLE_PROFILES: [&str; 4] = ["plc", "sys", "user", "siadesk"];
+/// Стартовое состояние: комплект ещё не выбран пользователем.
+pub const BUNDLE_NONE: &str = "none";
 
 /// Имя папки набора по умолчанию (рядом с папкой комплекта или под общей папкой).
 pub fn bundle_folder_name(profile: &str) -> &'static str {
@@ -244,9 +246,10 @@ impl Manifest {
             "sys" => &["SiaSetup", "SiaAI-Status", "SiaBlank", "SiaMirror"],
             "user" => &["SiaSetup", "SiaEdit", "SiaTaskRun", "SiaMotion", "SiaMaxStart", "SiaNumLockOn", "SiaZapretYoutube", "SiaScreens", "SiaPogoda", "SiaVolumeControl", "SiaRadioPlayer", "SiaBarClock", "SiaActivityWidget", "SiaTaskClock"],
             "siadesk" => &["SiaSetup", "SiaDeskClient", "SiaDeskServer", "SiaDeskService", "SiaDeskAndroid"],
-            _ => &["SiaSetup", "SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio", "SiaPLC-Map"],
+            _ => &[],
         };
         self.programs.retain(|p| ids.contains(&p.id.as_str()));
+        if ids.is_empty() { self.dependencies.clear(); }
         self.bundle_id = profile.to_string();
     }
 }
@@ -281,7 +284,7 @@ mod bundle_folder_tests {
     }
 
     #[test]
-    fn unknown_folder_keeps_plc_visible_and_creates_bundle_subfolders() {
+    fn unknown_folder_creates_bundle_subfolders_without_preselecting() {
         let dir = r"C:\Temp\111111111";
         assert_eq!(detect_bundle_from_dir(dir), None);
         let dirs: BTreeMap<String, String> = initial_bundle_dirs(dir);

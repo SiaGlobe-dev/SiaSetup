@@ -292,10 +292,12 @@ fn fill_bundle_combo(hwnd: HWND, lang_now: Lang, profile: &str) {
     unsafe {
         SendMessageW(combo, 0x014B, 0, 0); // CB_RESETCONTENT
         let mut selected = 0usize;
+        let mut prompt = wide(lang::t(lang_now).bundle_placeholder);
+        SendMessageW(combo, 0x0143, 0, prompt.as_mut_ptr() as LPARAM); // стартовая строка выбора
         for (i, p) in crate::model::BUNDLE_PROFILES.iter().enumerate() {
             let mut text = wide(lang::bundle_title(lang_now, p));
             SendMessageW(combo, 0x0143, 0, text.as_mut_ptr() as LPARAM); // CB_ADDSTRING
-            if *p == profile { selected = i; }
+            if *p == profile { selected = i + 1; }
         }
         SendMessageW(combo, 0x014E, selected, 0); // CB_SETCURSEL
     }
@@ -651,6 +653,7 @@ fn progress_status(lang_now: Lang, s: &AppState) -> String {
 
 fn status_text(s: &AppState, selected: usize) -> String {
     let tr = lang::t(s.lang);
+    if s.bundle_profile == crate::model::BUNDLE_NONE { return tr.bundle_hint.to_string(); }
     if s.installing { return progress_status(s.lang, s); }
     if s.catalog_loading && s.live.is_empty() { return tr.checking.to_string(); }
     if let Some(e) = &s.catalog_error { return format!("{} ({e})", tr.catalog_error); }
@@ -683,15 +686,16 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading, s.cancel_requested, s.bundle_profile.clone())
     };
     let tr = lang::t(lang_now);
+    let has_bundle = bundle_profile != crate::model::BUNDLE_NONE;
     let selected = checked_rows(hwnd).len();
     let btn = ctrl(hwnd, ID_BTN_INSTALL);
     set_text(btn, &if installing { tr.installing.to_string() } else { tr.install.replacen("{}", &selected.to_string(), 1) });
     unsafe {
-        EnableWindow(ctrl(hwnd, ID_LIST), (!installing) as i32);
-        EnableWindow(ctrl(hwnd, ID_EDIT_PATH), (!installing) as i32);
-        EnableWindow(ctrl(hwnd, ID_BTN_CHANGE), (!installing) as i32);
+        EnableWindow(ctrl(hwnd, ID_LIST), (!installing && has_bundle) as i32);
+        EnableWindow(ctrl(hwnd, ID_EDIT_PATH), (!installing && has_bundle) as i32);
+        EnableWindow(ctrl(hwnd, ID_BTN_CHANGE), (!installing && has_bundle) as i32);
         EnableWindow(ctrl(hwnd, ID_BUNDLE), (!installing && !catalog_loading) as i32);
-        let catalog_commands = (!installing && !catalog_loading) as i32;
+        let catalog_commands = (!installing && !catalog_loading && has_bundle) as i32;
         EnableWindow(ctrl(hwnd, ID_BTN_CLEAR), catalog_commands);
         EnableWindow(ctrl(hwnd, ID_BTN_SELECT_ALL), catalog_commands);
         EnableWindow(ctrl(hwnd, ID_BTN_CHECK), catalog_commands);
@@ -703,7 +707,7 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         set_text(stop, tr.stop);
         ShowWindow(stop, if installing { SW_SHOW } else { SW_HIDE });
         EnableWindow(stop, (installing && !cancel_requested) as i32);
-        EnableWindow(btn, (ready && !installing && selected > 0) as i32);
+        EnableWindow(btn, (ready && has_bundle && !installing && selected > 0) as i32);
         SendMessageW(ctrl(hwnd, ID_PROGRESS), PBM_SETPOS, (overall * 10) as usize, 0);
         let (show_file_bar, file_pos, file_label) = {
             let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
@@ -727,7 +731,9 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
     let (status, source_text) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         let _ = &live;
-        let txt = if installing || !live.is_empty() || s.catalog_loading || s.catalog_error.is_some() { status_text(&s, selected) } else { tr.checking.to_string() };
+        let txt = if s.bundle_profile == crate::model::BUNDLE_NONE { status_text(&s, selected) }
+            else if installing || !live.is_empty() || s.catalog_loading || s.catalog_error.is_some() { status_text(&s, selected) }
+            else { tr.checking.to_string() };
         let source = if s.progress.url.is_empty() { String::new() } else { lang::download_source(s.lang, &s.progress.source, &s.progress.url) };
         (txt, source)
     };
@@ -919,7 +925,10 @@ fn on_language_change(hwnd: HWND) {
 fn on_bundle_change(hwnd: HWND) {
     let combo = ctrl(hwnd, ID_BUNDLE);
     let sel = unsafe { SendMessageW(combo, 0x0147, 0, 0) } as i32; // CB_GETCURSEL
-    let Some(profile) = crate::model::BUNDLE_PROFILES.get(sel as usize).copied() else { return; };
+    let profile = if sel <= 0 { crate::model::BUNDLE_NONE } else {
+        let Some(p) = crate::model::BUNDLE_PROFILES.get((sel - 1) as usize).copied() else { return; };
+        p
+    };
     let (current, lang_now, blocked) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         (s.bundle_profile.clone(), s.lang, s.installing || s.catalog_loading || s.bundle_profile == profile)
@@ -931,7 +940,7 @@ fn on_bundle_change(hwnd: HWND) {
     let typed = get_text(ctrl(hwnd, ID_EDIT_PATH)).trim().to_string();
     let switched = {
         let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
-        if !typed.is_empty() {
+        if current != crate::model::BUNDLE_NONE && !typed.is_empty() {
             s.bundle_dirs.insert(current.clone(), typed.clone());
             s.install_dir = typed;
         }
@@ -942,12 +951,20 @@ fn on_bundle_change(hwnd: HWND) {
         fill_bundle_combo(hwnd, lang_now, &current);
         return;
     };
-    crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбран набор {active}; папка прежнего набора \"{old_dir}\" сохранена, папка нового \"{new_dir}\""));
+    if active == crate::model::BUNDLE_NONE {
+        crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбор комплекта сброшен — показано «{}»; папка прежнего набора \"{old_dir}\" сохранена, каталог не загружается до выбора", lang::t(lang_now).bundle_placeholder));
+    } else if old_dir.is_empty() {
+        crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбран набор {active}; папка установки по умолчанию \"{new_dir}\""));
+    } else {
+        crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбран набор {active}; папка прежнего набора \"{old_dir}\" сохранена, папка нового \"{new_dir}\""));
+    }
     set_text(ctrl(hwnd, ID_EDIT_PATH), &new_dir);
     fill_program_rows(hwnd, lang_now);
     refresh_language_texts(hwnd, lang_now);
     refresh_ui(hwnd, true);
-    worker::start_catalog(hwnd as isize);
+    if active != crate::model::BUNDLE_NONE {
+        worker::start_catalog(hwnd as isize);
+    }
 }
 
 fn reload_catalog(hwnd: HWND, action: &str) {
@@ -1636,8 +1653,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Ok(()) => {
                     crate::log_line("WM_CREATE: controls");
                     let _ = layout(hwnd);
-                    worker::start_catalog(hwnd as isize);
-                    crate::log_line("WM_CREATE: каталог запущен");
+                    let pending = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).bundle_profile == crate::model::BUNDLE_NONE };
+                    if pending {
+                        crate::log_line("WM_CREATE: комплект не выбран — ожидание выбора пользователя, каталог не запрашивается");
+                    } else {
+                        worker::start_catalog(hwnd as isize);
+                        crate::log_line("WM_CREATE: каталог запущен");
+                    }
                     0
                 }
                 Err(e) => {
