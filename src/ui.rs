@@ -711,6 +711,14 @@ fn refresh_column_headers(hwnd: HWND, lang_now: Lang) {
     }
 }
 
+/// Что показывают колонки Store и GitHub и нужно ли вместо версии GitHub рисовать тревожный знак.
+fn catalog_row_versions(s: &AppState, p: &crate::model::ProgramCard) -> (String, String, bool) {
+    let store = s.live.get(&p.id).map(|l| l.version.clone());
+    let github = s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone());
+    let mismatch = versions_differ(store.as_deref(), github.as_deref());
+    (store.unwrap_or_else(|| p.snapshot.version.clone()), github.unwrap_or_else(|| "—".to_string()), mismatch)
+}
+
 fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     let tr = lang::t(lang_now);
     set_text(ctrl(hwnd, ID_SUBTITLE), tr.subtitle);
@@ -722,10 +730,11 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     set_text(ctrl(hwnd, ID_BTN_LOG), tr.log_button);
     let (programs, summaries, versions, github_versions, installed_versions) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        let catalog = s.manifest.programs.iter().map(|p| catalog_row_versions(&s, p)).collect::<Vec<_>>();
         (s.manifest.programs.clone(),
          s.manifest.programs.iter().map(|p| display_summary(&s, p)).collect::<Vec<_>>(),
-         s.manifest.programs.iter().map(|p| effective_version(&s, &p.id).unwrap_or_else(|| p.snapshot.version.clone())).collect::<Vec<_>>(),
-         s.manifest.programs.iter().map(|p| s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone()).unwrap_or_else(|| "—".to_string())).collect::<Vec<_>>(),
+         catalog.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
+         catalog.iter().map(|v| if v.2 { "?".to_string() } else { v.1.clone() }).collect::<Vec<_>>(),
          s.installed.iter().map(|v| v.as_deref().map(worker::short_version).unwrap_or_else(|| "—".to_string())).collect::<Vec<_>>())
     };
     let list = ctrl(hwnd, ID_LIST);
@@ -743,9 +752,10 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
 fn apply_live_catalog(hwnd: HWND) {
     let (programs, versions, github_versions) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        let catalog = s.manifest.programs.iter().map(|p| catalog_row_versions(&s, p)).collect::<Vec<_>>();
         (s.manifest.programs.clone(),
-         s.manifest.programs.iter().map(|p| effective_version(&s, &p.id).unwrap_or_else(|| p.snapshot.version.clone())).collect::<Vec<_>>(),
-         s.manifest.programs.iter().map(|p| s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone()).unwrap_or_else(|| "—".to_string())).collect::<Vec<_>>())
+         catalog.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
+         catalog.iter().map(|v| if v.2 { "?".to_string() } else { v.1.clone() }).collect::<Vec<_>>())
     };
     let list = ctrl(hwnd, ID_LIST);
     for (i, p) in programs.iter().enumerate() {
@@ -1123,13 +1133,12 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
         if rr.right <= rr.left || rr.bottom <= rr.top { return CDRF_DODEFAULT as LRESULT; }
         let program_count = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).manifest.programs.len() };
         if row as usize >= program_count { return draw_dependencies_row(hwnd, cd, rr); }
-        let (p_name, p_summary, p_stack, p_version, p_github, p_installed, p_maturity, checked) = {
+        let (p_name, p_summary, p_stack, p_version, p_github, p_github_mismatch, p_installed, p_maturity, checked) = {
             let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
             let Some(p) = s.manifest.programs.get(row as usize) else { return CDRF_DODEFAULT as LRESULT; };
-            let ver = effective_version(&s, &p.id).unwrap_or_else(|| p.snapshot.version.clone());
-            let gh = s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone()).unwrap_or_else(|| "—".to_string());
+            let (ver, gh, mismatch) = catalog_row_versions(&s, p);
             let installed = s.installed.get(row as usize).cloned().flatten().map(|v| worker::short_version(&v)).unwrap_or_else(|| "—".to_string());
-            (p.display_name(), display_summary(&s, p), p.stack.replace(" · WebView2", "\nWebView2").replace(" · WebView", "\nWebView"), ver, gh, installed, p.maturity.clone(), s.checked.get(row as usize).copied().unwrap_or(false))
+            (p.display_name(), display_summary(&s, p), p.stack.replace(" · WebView2", "\nWebView2").replace(" · WebView", "\nWebView"), ver, gh, mismatch, installed, p.maturity.clone(), s.checked.get(row as usize).copied().unwrap_or(false))
         };
         let hdc = (*cd).nmcd.hdc;
         let g = gdi();
@@ -1146,6 +1155,24 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
             if col == 6 {
                 // Компактная цветная мини-шкала готовности вместо текста.
                 draw_maturity_bar(hdc, x + px(8), top + px(7), &p_maturity);
+                x += *width;
+                continue;
+            }
+            if col == 4 && p_github_mismatch {
+                // Store и GitHub разошлись: вся ячейка GitHub — красная плашка с крупным жёлтым вопросом.
+                let badge = RECT { left: x + px(1), top: rr.top + px(1), right: x + *width - px(1), bottom: rr.bottom - px(1) };
+                if badge.right > badge.left && badge.bottom > badge.top {
+                    let warn = CreateSolidBrush(rgb(190, 54, 43));
+                    FillRect(hdc, &badge, warn);
+                    DeleteObject(warn as HGDIOBJ);
+                    let old_badge_font = SelectObject(hdc, g.title as HGDIOBJ);
+                    SetTextColor(hdc, rgb(255, 230, 96));
+                    let mut question = wide("?");
+                    let mut rc = RECT { left: x, top: rr.top + px(2), right: x + *width, bottom: rr.bottom - px(2) };
+                    DrawTextW(hdc, question.as_mut_ptr(), -1, &mut rc, 0x1 | 0x4 | 0x20 | 0x800);
+                    SetTextColor(hdc, text_dark());
+                    SelectObject(hdc, old_badge_font);
+                }
                 x += *width;
                 continue;
             }

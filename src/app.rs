@@ -156,6 +156,15 @@ pub fn effective_version(s: &AppState, id: &str) -> Option<String> {
     best
 }
 
+/// Есть ли оба проверенных источника и расходятся ли их версии.
+/// Отсутствие одного из источников — не расхождение; хвостовые нули версии равнозначны.
+pub fn versions_differ(store: Option<&str>, github: Option<&str>) -> bool {
+    match (store, github) {
+        (Some(a), Some(b)) => !crate::worker::version_eq(a, b),
+        _ => false,
+    }
+}
+
 pub fn self_state(s: &AppState) -> Option<SelfState> {
     let card = s.manifest.programs.iter().find(|p| p.id == "SiaSetup")?;
     let latest = effective_version(s, "SiaSetup")?;
@@ -166,4 +175,19 @@ pub fn self_state(s: &AppState) -> Option<SelfState> {
     if copy_actual { Some(SelfState::UpToDate) }
     else if crate::worker::version_cmp(&latest, &current) > 0 { Some(SelfState::UpdateAvailable { current, latest }) }
     else { Some(SelfState::InstallNeeded) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::versions_differ;
+
+    #[test]
+    fn reports_only_real_differences_between_two_sources() {
+        assert!(versions_differ(Some("0.1.65"), Some("0.1.66")));
+        assert!(!versions_differ(Some("0.1.66"), Some("0.1.66.0")));
+        assert!(!versions_differ(Some("0.1.66"), Some("0.1.66")));
+        assert!(!versions_differ(None, Some("0.1.66")));
+        assert!(!versions_differ(Some("0.1.66"), None));
+        assert!(!versions_differ(None, None));
+    }
 }
