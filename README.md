@@ -42,6 +42,18 @@ SiaPLC-FBD-Mini, SiaPLC-HMI-Mini, SiaPLC-Flasher, SiaPLC-Atlas, SiaPLC-AiStudio.
 
 Сборка и выпуск выполняются через SiaPublish из `build.json` проекта. Файл `build.json` — внутренний контракт контура и в публичный репозиторий не входит. Манифест комплекта `sia.setup.manifest/1` генерирует SiaPublish по секции `setup_bundle` и данным `extra.setup` живого реестра, затем бинарник вшивает его; после компиляции SiaPublish проверяет SHA-256 вшитого манифеста через `SiaSetup.exe --bundle-info --json`.
 
+## Именные комплекты
+
+Установщик раздела называется по имени его папки: `SiaSetup-<Имя папки>.exe`. `SiaSetup.exe` — базовая заготовка. Один движок выбирает комплект по имени собственного исполняемого файла:
+
+| Исполняемый файл | Раздел | Состав |
+|---|---|---|
+| `SiaSetup.exe` | базовый | SiaSetup, SiaPLC-FBD-Mini, SiaPLC-HMI-Mini, SiaPLC-Flasher, SiaPLC-Atlas, SiaPLC-AiStudio, SiaPLC-Map |
+| `SiaSetup-Core-SiaPLC-Applications.exe` | Core-SiaPLC-Applications | SiaSetup, SiaPLC-FBD-Mini, SiaPLC-HMI-Mini, SiaPLC-Flasher, SiaPLC-Atlas, SiaPLC-AiStudio, SiaPLC-Map |
+| `SiaSetup-System-Utilities-SiaGlobe.exe` | System-Utilities-SiaGlobe | SiaSetup, SiaAI-Status, SiaBlank |
+| `SiaSetup-User-Utilities.exe` | User-Utilities | SiaSetup, SiaEdit, SiaTaskRun, SiaMotion, SiaMaxStart, SiaNumLockOn, SiaZapretYoutube, SiaScreens, SiaPogoda, SiaVolumeControl, SiaRadioPlayer, SiaBarClock, SiaActivityWidget, SiaTaskClock |
+| `SiaSetup-CORE-SIADESK.exe` | CORE-SIADESK | SiaSetup, SiaDeskClient, SiaDeskServer, SiaDeskService, SiaDeskAndroid |
+
 ## Лицензия и авторство
 
 MIT License · Copyright (c) 2026 Elena Me, SiaGlobe, SiaPLC · https://siaplc.ru · Разработчик: https://vk.ru/siaplc
