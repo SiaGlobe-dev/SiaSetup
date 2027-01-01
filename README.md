@@ -51,7 +51,7 @@ SiaPLC-FBD-Mini, SiaPLC-HMI-Mini, SiaPLC-Flasher, SiaPLC-Atlas, SiaPLC-AiStudio.
 |---|---|---|
 | `SiaSetup.exe` | базовый | SiaSetup, SiaPLC-FBD-Mini, SiaPLC-HMI-Mini, SiaPLC-Flasher, SiaPLC-Atlas, SiaPLC-AiStudio, SiaPLC-Map |
 | `SiaSetup-Core-SiaPLC-Applications.exe` | Core-SiaPLC-Applications | SiaSetup, SiaPLC-FBD-Mini, SiaPLC-HMI-Mini, SiaPLC-Flasher, SiaPLC-Atlas, SiaPLC-AiStudio, SiaPLC-Map |
-| `SiaSetup-System-Utilities-SiaGlobe.exe` | System-Utilities-SiaGlobe | SiaSetup, SiaAI-Status, SiaBlank |
+| `SiaSetup-System-Utilities-SiaGlobe.exe` | System-Utilities-SiaGlobe | SiaSetup, SiaAI-Status, SiaBlank, SiaMirror |
 | `SiaSetup-User-Utilities.exe` | User-Utilities | SiaSetup, SiaEdit, SiaTaskRun, SiaMotion, SiaMaxStart, SiaNumLockOn, SiaZapretYoutube, SiaScreens, SiaPogoda, SiaVolumeControl, SiaRadioPlayer, SiaBarClock, SiaActivityWidget, SiaTaskClock |
 | `SiaSetup-CORE-SIADESK.exe` | CORE-SIADESK | SiaSetup, SiaDeskClient, SiaDeskServer, SiaDeskService, SiaDeskAndroid |
 

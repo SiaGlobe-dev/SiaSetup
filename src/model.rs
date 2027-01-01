@@ -174,7 +174,7 @@ impl Manifest {
     pub fn select_bundle(&mut self, profile: &str) {
         let ids: &[&str] = match profile {
             "plc" => &["SiaSetup", "SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio", "SiaPLC-Map"],
-            "sys" => &["SiaSetup", "SiaAI-Status", "SiaBlank"],
+            "sys" => &["SiaSetup", "SiaAI-Status", "SiaBlank", "SiaMirror"],
             "user" => &["SiaSetup", "SiaEdit", "SiaTaskRun", "SiaMotion", "SiaMaxStart", "SiaNumLockOn", "SiaZapretYoutube", "SiaScreens", "SiaPogoda", "SiaVolumeControl", "SiaRadioPlayer", "SiaBarClock", "SiaActivityWidget", "SiaTaskClock"],
             "siadesk" => &["SiaSetup", "SiaDeskClient", "SiaDeskServer", "SiaDeskService", "SiaDeskAndroid"],
             _ => &["SiaSetup", "SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio", "SiaPLC-Map"],
