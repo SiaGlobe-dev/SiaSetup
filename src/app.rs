@@ -225,7 +225,7 @@ mod tests {
     fn card(id: &str) -> ProgramCard {
         ProgramCard {
             id: id.to_string(), name: id.to_string(), summary: String::new(), stack: format!("{id}-stack"),
-            maturity: "stable".to_string(), deps: Vec::new(), recommended: false, self_exe: None,
+            maturity: "stable".to_string(), deps: Vec::new(), recommended: false, self_exe: None, self_source_exe: None,
             artifact: None, runtime: None, target_rel: None,
             snapshot: Snapshot { version: "1.0".to_string(), url: String::new(), sha256: String::new(), size: 0, built: None },
         }

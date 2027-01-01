@@ -31,6 +31,10 @@ pub struct ProgramCard {
     /// Назначается в main из имени текущего файла, а не берётся из универсального манифеста.
     #[serde(default)]
     pub self_exe: Option<String>,
+    /// Штатное имя того же установщика в Sia Store и GitHub. Для браузерной
+    /// копии «… (1).exe» здесь остаётся каноническое имя без номера копии.
+    #[serde(default)]
+    pub self_source_exe: Option<String>,
     /// Основной файл поставки: exe программы или apk для Android-компонента.
     #[serde(default)]
     pub artifact: Option<String>,
@@ -56,10 +60,19 @@ impl ProgramCard {
 
     pub fn display_name(&self) -> String {
         if self.id == "SiaSetup" {
-            self.target_rel()
+            self.source_exe_name()
         } else {
             self.id.clone()
         }
+    }
+
+    /// Штатное имя EXE для поиска своего файла в Store и GitHub. Отличается
+    /// от self_exe только у браузерной копии с суффиксом « (1)», « (2)».
+    pub fn source_exe_name(&self) -> String {
+        if self.id != "SiaSetup" { return String::new(); }
+        self.self_source_exe.clone().filter(|s| !s.trim().is_empty())
+            .or_else(|| self.self_exe.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "SiaSetup.exe".to_string())
     }
 
     pub fn artifact_name(&self) -> String {
@@ -141,14 +154,56 @@ impl GitHubOffer {
     }
 }
 
+/// Разобрать имя файла установщика: точное штатное имя либо копия, которую
+/// браузер сохранил с номером « (1)», « (2)». Любые добавленные вручную
+/// окончания не принимаются: по имени EXE выбирается комплект и самообновление.
+/// Возвращает (штатное имя файла, профиль комплекта).
+pub fn installer_identity(file_name: &str) -> Option<(&'static str, &'static str)> {
+    const NAMES: [(&str, &str, &str); 5] = [
+        ("SiaSetup.exe", "siasetup", "base"),
+        ("SiaSetup-Core-SiaPLC-Applications.exe", "siasetup-core-siaplc-applications", "plc"),
+        ("SiaSetup-System-Utilities-SiaGlobe.exe", "siasetup-system-utilities-siaglobe", "sys"),
+        ("SiaSetup-User-Utilities.exe", "siasetup-user-utilities", "user"),
+        ("SiaSetup-CORE-SIADESK.exe", "siasetup-core-siadesk", "siadesk"),
+    ];
+    let lower = file_name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe")?;
+    let mut name = stem.trim_end();
+    loop {
+        let Some(open) = name.rfind('(') else { break; };
+        if !name.ends_with(')') { break; }
+        let inner = &name[open + 1..name.len() - 1];
+        let before = &name[..open];
+        let spaced = before.as_bytes().last().map(|b| b.is_ascii_whitespace()).unwrap_or(false);
+        if !spaced || inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) { break; }
+        name = before.trim_end();
+    }
+    NAMES.iter().find(|(_, lower_name, _)| *lower_name == name)
+        .map(|(canonical, _, profile)| (*canonical, *profile))
+}
+
+pub fn canonical_installer_for_profile(profile: &str) -> &'static str {
+    match profile {
+        "plc" => "SiaSetup-Core-SiaPLC-Applications.exe",
+        "sys" => "SiaSetup-System-Utilities-SiaGlobe.exe",
+        "user" => "SiaSetup-User-Utilities.exe",
+        "siadesk" => "SiaSetup-CORE-SIADESK.exe",
+        _ => "SiaSetup.exe",
+    }
+}
+
 impl Manifest {
     /// Именной установщик показывает и устанавливает сам себя: его имя — имя
     /// запущенного файла, а не универсальная строка SiaSetup из манифеста.
-    pub fn set_self_executable(&mut self, file_name: &str) {
+    pub fn set_self_executable(&mut self, file_name: &str, source_file_name: &str) {
         if let Some(p) = self.programs.iter_mut().find(|p| p.id == "SiaSetup") {
             let leaf = file_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
             if !leaf.is_empty() && !leaf.contains(['/', '\\', ':', '\0']) {
                 p.self_exe = Some(leaf.to_string());
+            }
+            let source = source_file_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+            if !source.is_empty() && !source.contains(['/', '\\', ':', '\0']) {
+                p.self_source_exe = Some(source.to_string());
             }
         }
     }
@@ -181,5 +236,47 @@ impl Manifest {
         };
         self.programs.retain(|p| ids.contains(&p.id.as_str()));
         self.bundle_id = profile.to_string();
+    }
+}
+
+#[cfg(test)]
+mod installer_name_tests {
+    use super::installer_identity;
+
+    #[test]
+    fn recognizes_all_five_canonical_installers() {
+        assert_eq!(installer_identity("SiaSetup.exe").map(|x| x.1), Some("base"));
+        assert_eq!(installer_identity("SiaSetup-Core-SiaPLC-Applications.exe").map(|x| x.1), Some("plc"));
+        assert_eq!(installer_identity("SiaSetup-System-Utilities-SiaGlobe.exe").map(|x| x.1), Some("sys"));
+        assert_eq!(installer_identity("SiaSetup-User-Utilities.exe").map(|x| x.1), Some("user"));
+        assert_eq!(installer_identity("SiaSetup-CORE-SIADESK.exe").map(|x| x.1), Some("siadesk"));
+    }
+
+    #[test]
+    fn browser_duplicate_numbers_keep_canonical_name_and_bundle() {
+        for file in [
+            "SiaSetup-System-Utilities-SiaGlobe (1).exe",
+            "SiaSetup-System-Utilities-SiaGlobe (2).exe",
+            "siasetup-system-utilities-siaglobe (12).EXE",
+            "SiaSetup-System-Utilities-SiaGlobe (1) (2).exe",
+        ] {
+            assert_eq!(installer_identity(file), Some(("SiaSetup-System-Utilities-SiaGlobe.exe", "sys")), "{file}");
+        }
+        assert_eq!(installer_identity("SiaSetup (1).exe"), Some(("SiaSetup.exe", "base")));
+        assert_eq!(installer_identity("SiaSetup-User-Utilities (2).exe").map(|x| x.1), Some("user"));
+    }
+
+    #[test]
+    fn arbitrary_rename_is_not_treated_as_a_bundle() {
+        for file in [
+            "SiaSetup-System-Utilities-SiaGlobe-sdfsdfdsfsdfsds.exe",
+            "SiaSetup-System-Utilities-SiaGlobe - копия.exe",
+            "SiaSetup-System-Utilities-SiaGlobe (1) extra.exe",
+            "SiaSetup-System-Utilities-SiaGlobe().exe",
+            "SiaSetup-System-Utilities-SiaGlobe.exe.exe",
+            "MySetup.exe",
+        ] {
+            assert_eq!(installer_identity(file), None, "{file}");
+        }
     }
 }

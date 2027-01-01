@@ -141,11 +141,31 @@ fn default_install_dir(_manifest: &Manifest) -> String {
         .into_owned()
 }
 
-fn fatal(text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+fn message_box(title: &str, text: &str, flags: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
     let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let c: Vec<u16> = "SiaSetup".encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR); }
+    let c: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags); }
+}
+
+fn fatal(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
+    message_box("SiaSetup", text, MB_OK | MB_ICONERROR);
+}
+
+fn refused_installer_name(file_name: &str) -> String {
+    format!(
+        "Установщик запущен под изменённым именем:\n{file_name}\n\n\
+SiaSetup — один универсальный EXE для пяти комплектов. Свой комплект и файл для самообновления он определяет по точному имени файла. Добавленные вручную слова и окончания меняют это имя, поэтому программа остановлена: показывать список и устанавливать программы по такому файлу нельзя.\n\n\
+Ничего не установлено и не изменено.\n\n\
+Верните файлу исходное имя, под которым он был скачан. Штатные имена:\n\
+• SiaSetup.exe\n\
+• SiaSetup-Core-SiaPLC-Applications.exe\n\
+• SiaSetup-System-Utilities-SiaGlobe.exe\n\
+• SiaSetup-User-Utilities.exe\n\
+• SiaSetup-CORE-SIADESK.exe\n\n\
+Номера копий, которые добавляет браузер при повторном скачивании — « (1)», « (2)» и следующие, — допускаются: такой файл распознаётся как исходный. Любые другие суффиксы, пробелы или слова в имени недопустимы."
+    )
 }
 
 fn main() {
@@ -154,23 +174,44 @@ fn main() {
         Ok(m) => m,
         Err(e) => { fatal(&format!("SiaSetup: повреждён вшитый манифест: {e}")); std::process::exit(2); }
     };
-    let stem = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase())).unwrap_or_default();
     let self_exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "SiaSetup.exe".to_string());
-    let mut profile = match stem.as_str() {
-        "siasetup" => "base",
-        "siasetup-core-siaplc-applications" => "plc",
-        "siasetup-system-utilities-siaglobe" => "sys",
-        "siasetup-user-utilities" => "user",
-        "siasetup-core-siadesk" => "siadesk",
-        _ => "base",
-    }.to_string();
-    if let Some(pos) = args.iter().position(|a| a == "--bundle") { if let Some(v) = args.get(pos + 1) { if ["base", "plc", "sys", "user", "siadesk"].contains(&v.as_str()) { profile = v.clone(); } } }
+    let identity = model::installer_identity(&self_exe);
+    let mut profile = identity.map(|(_, p)| p.to_string()).unwrap_or_default();
+    let mut source_exe = identity.map(|(canonical, _)| canonical.to_string()).unwrap_or_default();
+    let mut explicit_bundle = false;
+    if let Some(pos) = args.iter().position(|a| a == "--bundle") {
+        if let Some(v) = args.get(pos + 1) {
+            if ["base", "plc", "sys", "user", "siadesk"].contains(&v.as_str()) {
+                profile = v.clone();
+                explicit_bundle = true;
+            }
+        }
+    }
+    let diagnostic = args.iter().any(|a| a == "--bundle-info" || a == "--version");
+    if identity.is_none() && !explicit_bundle {
+        if !diagnostic {
+            // Не показываем базовый список вместо непонятно переименованного файла:
+            // без штатного имени невозможно достоверно определить комплект и
+            // найти этот EXE для самообновления. Объясняем это до создания окна.
+            let text = refused_installer_name(&self_exe);
+            log_line(&format!("=== SiaSetup {} · старт PID {} · exe {} ===", env!("CARGO_PKG_VERSION"), std::process::id(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+            log_line(&format!("ИМЯ УСТАНОВЩИКА: отклонено — «{self_exe}» (не штатное имя и не браузерная копия «Имя (N).exe»)"));
+            log_line(&text);
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK};
+            message_box("SiaSetup — имя файла изменено", &text, MB_OK | MB_ICONWARNING);
+            std::process::exit(2);
+        }
+        profile = "base".to_string();
+    }
+    if source_exe.is_empty() {
+        source_exe = model::canonical_installer_for_profile(&profile).to_string();
+    }
     // Диагностика вшитого манифеста всегда показывает полный универсальный набор;
     // интерфейс и установка работают только с выбранным профилем комплекта.
     if !args.iter().any(|a| a == "--bundle-info") { manifest.select_bundle(&profile); }
     // Первая строка — не абстрактный SiaSetup, а реально запущенный установщик:
     // SiaSetup.exe либо именной SiaSetup-<Имя папки раздела>.exe.
-    manifest.set_self_executable(&self_exe);
+    manifest.set_self_executable(&self_exe, &source_exe);
     // Штатное завершение прошлого самообновления: новый exe уже работает,
     // прежняя копия рядом больше не нужна.
     worker::cleanup_old_self();
@@ -196,6 +237,11 @@ fn main() {
     {
         let s = shared().lock().unwrap_or_else(|e| e.into_inner());
         log_line(&format!("=== SiaSetup {} · старт PID {} · exe {} ===", env!("CARGO_PKG_VERSION"), std::process::id(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+        if let Some((canonical, _)) = identity {
+            if !self_exe.eq_ignore_ascii_case(canonical) {
+                log_line(&format!("ИМЯ УСТАНОВЩИКА: браузерная копия «{self_exe}» распознана как «{canonical}»"));
+            }
+        }
         let elevated = runtime_control::is_elevated();
         log_line(&format!("ПРАВА: SiaSetup PID {} запущен {} (повышенный токен: {})", std::process::id(),
             if elevated { "с правами администратора" } else { "БЕЗ повышения прав" },

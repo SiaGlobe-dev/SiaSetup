@@ -165,7 +165,10 @@ pub fn start_catalog(hwnd: isize) {
 pub fn fetch_live() -> Result<LiveCatalog, String> {
     let (url, wanted, schema, self_exe) = {
         let s = lock();
-        let self_exe = s.manifest.programs.iter().find(|p| p.id == "SiaSetup").map(|p| p.target_rel()).unwrap_or_else(|| "SiaSetup.exe".to_string());
+        // В Store/GitHub установщик лежит под штатным именем. Запущенная
+        // браузерная копия «… (1).exe» ищет тот же файл, но ставит и
+        // обновляет фактически запущенный файл (target_rel).
+        let self_exe = s.manifest.programs.iter().find(|p| p.id == "SiaSetup").map(|p| p.source_exe_name()).unwrap_or_else(|| "SiaSetup.exe".to_string());
         (s.manifest.store.catalog_url.clone(), s.manifest.programs.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), s.manifest.store.schema_version, self_exe)
     };
     crate::download_log_line(&format!("КАТАЛОГ: GET {url} (WinHTTP, HTTPS, лимит 2 МБ)"));
