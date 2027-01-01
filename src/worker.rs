@@ -1262,7 +1262,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                     Err(e) => { let _ = fs::remove_file(&file); return Err(format!("{}: {e}", dep_label(dep))); }
                 };
                 if let Some(lp) = &ms_log {
-                    if let Ok(meta) = fs::metadata(lp) { crate::log_line(&format!("ЖУРНАЛ УСТАНОВЩИКА: {} — {} байт (сохранён рядом с SiaSetup.log)", lp.display(), meta.len())); }
+                    if let Ok(meta) = fs::metadata(lp) { crate::log_line(&format!("ЖУРНАЛ УСТАНОВЩИКА: {} — {} байт (сохранён рядом с основным журналом {})", lp.display(), meta.len(), crate::log_path().display())); }
                 }
                 let _ = fs::remove_file(&file);
                 if ![0u32, 1641, 3010].contains(&code) {

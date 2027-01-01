@@ -22,19 +22,29 @@ static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn shared() -> &'static Mutex<AppState> { SHARED.get().expect("state initialized before UI") }
 
+/// Имя журнала — имя действительно запущенного exe: SiaSetup.exe или именной комплект.
+fn log_stem() -> String {
+    std::env::current_exe().ok()
+        .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(|s| s.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "SiaSetup".to_string())
+}
+
 pub fn log_path() -> &'static std::path::Path {
     LOG_PATH.get_or_init(|| {
         // Штатный журнал — рядом с EXE. Если папка только для чтения, уходим в LocalAppData.
+        let stem = log_stem();
+        let file = format!("{stem}.log");
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let p = dir.join("SiaSetup.log");
+                let p = dir.join(&file);
                 if std::fs::OpenOptions::new().create(true).append(true).open(&p).is_ok() { return p; }
             }
         }
-        let dir = std::env::var("LOCALAPPDATA").map(|x| std::path::PathBuf::from(x).join("SiaGlobe").join("SiaSetup"))
-            .unwrap_or_else(|_| std::env::temp_dir().join("SiaSetup"));
+        let dir = std::env::var("LOCALAPPDATA").map(|x| std::path::PathBuf::from(x).join("SiaGlobe").join(&stem))
+            .unwrap_or_else(|_| std::env::temp_dir().join(&stem));
         let _ = std::fs::create_dir_all(&dir);
-        dir.join("SiaSetup.log")
+        dir.join(file)
     })
 }
 
@@ -80,7 +90,7 @@ fn write_log(path: &std::path::Path, s: &str) {
         // Первая строка нового дня — датированная шапка. Она пишется и при
         // запуске нового процесса, и при смене даты в уже работающем.
         if let Some(day) = fresh_day.as_deref() {
-            let _ = writeln!(f, "[{stamp}] [pid {}] === SiaSetup log {day} ===", std::process::id());
+            let _ = writeln!(f, "[{stamp}] [pid {}] === {} log {day} ===", std::process::id(), log_stem());
         }
         for line in s.replace('\r', "").split('\n') {
             let _ = writeln!(f, "[{stamp}] [pid {}] {line}", std::process::id());
@@ -95,7 +105,7 @@ pub fn log_line(s: &str) { write_log(log_path(), s); }
 /// Отдельный журнал загрузчика: транспорт, GitHub/Store-запросы, ссылки,
 /// байты, прогресс, SHA-256, распаковка и скопированные артефакты.
 pub fn download_log_path() -> &'static std::path::Path {
-    DOWNLOAD_LOG_PATH.get_or_init(|| log_dir().join("SiaSetup-download.log"))
+    DOWNLOAD_LOG_PATH.get_or_init(|| log_dir().join(format!("{}-download.log", log_stem())))
 }
 
 /// Технический журнал загрузок также существует только за текущий день:
@@ -186,6 +196,13 @@ fn main() {
     {
         let s = shared().lock().unwrap_or_else(|e| e.into_inner());
         log_line(&format!("=== SiaSetup {} · старт PID {} · exe {} ===", env!("CARGO_PKG_VERSION"), std::process::id(), std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+        let elevated = runtime_control::is_elevated();
+        log_line(&format!("ПРАВА: SiaSetup PID {} запущен {} (повышенный токен: {})", std::process::id(),
+            if elevated { "с правами администратора" } else { "БЕЗ повышения прав" },
+            if elevated { "подтверждён" } else { "отсутствует" }));
+        if !elevated {
+            log_line("ПРАВА: ВНИМАНИЕ — без прав администратора замена файлов и перезапуск программ с UAC недоступны");
+        }
         log_line(&format!("Манифест: schema={} bundle={} программ={} зависимостей={}", s.manifest.schema, s.manifest.bundle_id, s.manifest.programs.len(), s.manifest.dependencies.len()));
         log_line(&format!("Каталог Store: {} · папка установки по умолчанию: {}", s.manifest.store.catalog_url, s.default_dir));
     }
