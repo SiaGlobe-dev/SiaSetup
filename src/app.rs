@@ -126,6 +126,9 @@ pub struct AppState {
     pub resumed_after_self_update: bool,
     pub catalog_loading: bool,
     pub catalog_error: Option<String>,
+    /// Сколько GitHub-проверок каталога уже завершено и сколько всего.
+    pub catalog_done: u32,
+    pub catalog_total: u32,
     pub installing: bool,
     pub cancel_requested: bool,
     pub progress: ProgressState,
@@ -145,7 +148,7 @@ impl AppState {
                installed_this_run: Vec::new(),
                self_status: None, self_in_place_updated: false, restarting: false, resumed_after_self_update: false,
                lang: Lang::Ru, live: BTreeMap::new(), github: BTreeMap::new(), catalog_loading: true,
-               catalog_error: None, installing: false, cancel_requested: false, progress: ProgressState::default(), outcome: Outcome::None }
+               catalog_error: None, catalog_done: 0, catalog_total: 0, installing: false, cancel_requested: false, progress: ProgressState::default(), outcome: Outcome::None }
     }
 
     /// Начальная настройка универсального окна: выбрать стартовый набор и
@@ -198,6 +201,8 @@ impl AppState {
         self.github.clear();
         self.catalog_loading = false;
         self.catalog_error = None;
+        self.catalog_done = 0;
+        self.catalog_total = 0;
         self.self_status = None;
         self.self_in_place_updated = false;
         self.outcome = Outcome::None;
@@ -219,6 +224,8 @@ impl AppState {
         self.github.clear();
         self.catalog_loading = true;
         self.catalog_error = None;
+        self.catalog_done = 0;
+        self.catalog_total = 0;
         self.self_status = None;
         self.self_in_place_updated = false;
         self.outcome = Outcome::None;

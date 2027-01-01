@@ -145,11 +145,54 @@ pub struct LiveCatalog {
 }
 
 pub fn start_catalog(hwnd: isize) {
+    let total = { let s = lock(); s.manifest.programs.len() as u32 };
+    if total > 0 {
+        let mut s = lock();
+        s.catalog_done = 0;
+        s.catalog_total = total;
+        s.progress = ProgressState { active: true, step: 1, total: 1, fraction: 0.0, percent: Some(0), item: "Проверка каталога GitHub".to_string(), op: Op::CheckingDeps, ..Default::default() };
+        drop(s);
+        post(hwnd, WM_APP_PROGRESS);
+    }
     std::thread::spawn(move || {
-        let result = fetch_live();
+        let mut last_done = 0u32;
+        let mut segment_started = Instant::now();
+        let result = fetch_live_with_progress(|done, total| {
+            let now = Instant::now();
+            if done != last_done { last_done = done; segment_started = now; }
+            let virtual_progress;
+            {
+                let mut s = lock();
+                s.catalog_done = done;
+                s.catalog_total = total;
+                // Реальные завершённые проверки задают нижнюю границу. Внутри
+                // ожидания следующей полоса плавно движется по времени, но
+                // не выдаёт себя за готовую: последние 8% сегмента — только
+                // после фактического ответа GitHub.
+                virtual_progress = if total == 0 { 0.0 }
+                    else if done >= total { 1.0 }
+                    else {
+                        let base = done as f64 / total as f64;
+                        let cap = 1.0 / total as f64;
+                        let elapsed = now.duration_since(segment_started).as_secs_f64();
+                        (base + cap * 0.92 * (elapsed / (elapsed + 0.35))).clamp(0.0, 1.0)
+                    };
+                s.progress.active = true;
+                s.progress.step = 1;
+                s.progress.total = 1;
+                s.progress.fraction = virtual_progress;
+                s.progress.percent = Some((virtual_progress * 100.0).round() as u32);
+                s.progress.item = "Проверка каталога GitHub".to_string();
+                s.progress.op = Op::CheckingDeps;
+            }
+            post(hwnd, WM_APP_PROGRESS);
+        });
         {
             let mut s = lock();
             s.catalog_loading = false;
+            s.catalog_done = 0;
+            s.catalog_total = 0;
+            s.progress = ProgressState::default();
             match result {
                 Ok(cat) => {
                     crate::log_line(&format!("КАТАЛОГ: готово, актуальных версий: {}; GitHub-проверок: {}", cat.store.len(), cat.github.len()));
@@ -163,6 +206,10 @@ pub fn start_catalog(hwnd: isize) {
 }
 
 pub fn fetch_live() -> Result<LiveCatalog, String> {
+    fetch_live_with_progress(|_, _| {})
+}
+
+fn fetch_live_with_progress<F: FnMut(u32, u32)>(mut on_github_progress: F) -> Result<LiveCatalog, String> {
     let (url, wanted, schema, self_exe) = {
         let s = lock();
         // В Store/GitHub установщик лежит под штатным именем. Запущенная
@@ -212,6 +259,7 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
     // GitHub проверяется первым источником-кандидатом для каждой программы.
     // Ошибка GitHub не блокирует установку: она подробно пишется в журнал,
     // после чего ниже установщик выбирает резервный Sia Store.
+    let total_github = wanted.len() as u32;
     let mut github = std::thread::scope(|scope| {
         let mut jobs = Vec::new();
         for id in wanted.iter().cloned() {
@@ -220,9 +268,30 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
             jobs.push((id, scope.spawn(move || check_github_release(&job_id, preferred_self.as_deref()))));
         }
         let mut map = BTreeMap::new();
-        for (id, handle) in jobs {
-            let lookup = handle.join().unwrap_or_else(|_| GitHubLookup::Unavailable("внутренняя ошибка потока проверки GitHub".to_string()));
-            map.insert(id, lookup);
+        on_github_progress(0, total_github);
+        // Ждём именно завершившиеся потоки, чтобы полоса росла по факту
+        // готовности каждой GitHub-проверки, а не только в конце всего пакета.
+        let mut pending = jobs;
+        let mut done = 0u32;
+        while !pending.is_empty() {
+            let mut still = Vec::new();
+            let mut finished_any = false;
+            for (id, handle) in pending {
+                if handle.is_finished() {
+                    let lookup = handle.join().unwrap_or_else(|_| GitHubLookup::Unavailable("внутренняя ошибка потока проверки GitHub".to_string()));
+                    map.insert(id, lookup);
+                    done += 1;
+                    finished_any = true;
+                    on_github_progress(done, total_github);
+                } else {
+                    still.push((id, handle));
+                }
+            }
+            pending = still;
+            if !pending.is_empty() {
+                if !finished_any { std::thread::sleep(Duration::from_millis(40)); }
+                on_github_progress(done, total_github);
+            }
         }
         map
     });

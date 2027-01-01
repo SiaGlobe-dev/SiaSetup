@@ -663,7 +663,14 @@ fn status_text(s: &AppState, selected: usize) -> String {
     let tr = lang::t(s.lang);
     if s.bundle_profile == crate::model::BUNDLE_NONE { return tr.bundle_hint.to_string(); }
     if s.installing { return progress_status(s.lang, s); }
-    if s.catalog_loading && s.live.is_empty() { return tr.checking.to_string(); }
+    if s.catalog_loading && s.live.is_empty() {
+        let total = s.catalog_total;
+        if total > 0 {
+            let done = s.catalog_done.min(total);
+            return tr.catalog_progress.replacen("{}", &done.to_string(), 1).replacen("{}", &total.to_string(), 1);
+        }
+        return tr.checking.to_string();
+    }
     if let Some(e) = &s.catalog_error { return format!("{} ({e})", tr.catalog_error); }
     match &s.outcome {
         Outcome::Success { installed, skipped } => {
@@ -699,9 +706,13 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
     let btn = ctrl(hwnd, ID_BTN_INSTALL);
     set_text(btn, &if installing { tr.installing.to_string() } else { tr.install.replacen("{}", &selected.to_string(), 1) });
     unsafe {
-        EnableWindow(ctrl(hwnd, ID_LIST), (!installing && has_bundle) as i32);
-        EnableWindow(ctrl(hwnd, ID_EDIT_PATH), (!installing && has_bundle) as i32);
-        EnableWindow(ctrl(hwnd, ID_BTN_CHANGE), (!installing && has_bundle) as i32);
+        // Пока каталог выбранного комплекта не готов, таблица, чекбоксы и
+        // папка полностью заблокированы: случайный клик не изменит отметки.
+        let _ = &programs;
+        let content_ready = (ready && has_bundle && !installing) as i32;
+        EnableWindow(ctrl(hwnd, ID_LIST), content_ready);
+        EnableWindow(ctrl(hwnd, ID_EDIT_PATH), content_ready);
+        EnableWindow(ctrl(hwnd, ID_BTN_CHANGE), content_ready);
         EnableWindow(ctrl(hwnd, ID_BUNDLE), (!installing && !catalog_loading) as i32);
         let catalog_commands = (!installing && !catalog_loading && has_bundle) as i32;
         EnableWindow(ctrl(hwnd, ID_BTN_CLEAR), catalog_commands);
@@ -1683,7 +1694,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let id = (wparam & 0xffff) as i32;
             let code = ((wparam >> 16) & 0xffff) as u32;
             if id == ID_EDIT_PATH && code == EN_CHANGE {
-                let has_live = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.live.contains_key("SiaSetup") && !s.installing };
+                let has_live = {
+                    let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+                    !s.installing && !s.catalog_loading && s.catalog_error.is_none()
+                        && s.bundle_profile != crate::model::BUNDLE_NONE && !s.live.is_empty()
+                };
                 if UI_READY.load(Ordering::Relaxed) && has_live {
                     apply_smart_defaults(hwnd);
                     refresh_ui(hwnd, false);
@@ -1716,8 +1731,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let nm = lparam as *const NMITEMACTIVATE;
                     let row = (*nm).iItem;
                     if row >= 0 {
-                        let installed = crate::shared().lock().unwrap_or_else(|e| e.into_inner()).installing;
-                        if !installed {
+                        let busy = {
+                            let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+                            s.installing || s.catalog_loading || s.catalog_error.is_some() || s.bundle_profile == crate::model::BUNDLE_NONE
+                        };
+                        if !busy {
                             {
                                 let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(v) = s.checked.get_mut(row as usize) { *v = !*v; }
