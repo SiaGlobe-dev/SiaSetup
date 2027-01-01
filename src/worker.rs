@@ -591,21 +591,44 @@ fn file_name_safe(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
 }
 
-fn retry_busy(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let mut attempt = 0;
+const FILE_RETRY_MAX: u32 = 12;
+
+/// Повторить файловую операцию, если Windows временно не отдаёт файл
+/// (5 ACCESS_DENIED, 32/33 sharing violation). Каждый повтор и его причина
+/// попадают в основной журнал: по нему видно, был ли это один занятый файл,
+/// сколько раз и с какой задержкой установщик пробовал его освободить.
+fn retry_busy(operation: &str, mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut retries = 0u32;
     loop {
         match f() {
-            Ok(()) => return Ok(()),
-            Err(e) if matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)) && attempt < 7 => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(350));
+            Ok(()) => {
+                if retries > 0 {
+                    crate::log_line(&format!("ФАЙЛ: {operation} — успешно с попытки {} после повторов", retries + 1));
+                }
+                return Ok(());
             }
-            Err(e) => return Err(e),
+            Err(e) if matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)) && retries < FILE_RETRY_MAX => {
+                let delay = (250u64 * (retries as u64 + 1)).min(1000);
+                crate::log_line(&format!(
+                    "ФАЙЛ: {operation} — попытка {} из {} не удалась: {e}; повтор {retries}/{FILE_RETRY_MAX} через {delay} мс",
+                    retries + 1, FILE_RETRY_MAX + 1, retries = retries + 1
+                ));
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            Err(e) => {
+                crate::log_line(&format!(
+                    "ФАЙЛ: {operation} — НЕ УДАЛОСЬ с попытки {} из {}: {e}; повторы прекращены",
+                    retries + 1, FILE_RETRY_MAX + 1
+                ));
+                return Err(e);
+            }
         }
     }
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    crate::log_line(&format!("ФАЙЛЫ: папка \"{}\" -> \"{}\"", from.display(), to.display()));
     fs::create_dir_all(to).map_err(|e| format!("не создать папку {}: {e}", to.display()))?;
     let mut entries: Vec<_> = fs::read_dir(from).map_err(|e| format!("не прочитать {}: {e}", from.display()))?
         .filter_map(|x| x.ok()).collect();
@@ -618,15 +641,18 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
         else {
             if cancel_requested() { return cancel_error(); }
             let tmp = to.join(format!(".{}.siasetup-new-{}", e.file_name().to_string_lossy(), std::process::id()));
-            retry_busy(|| fs::copy(&p, &tmp).map(|_| ())).map_err(|err| {
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            crate::log_line(&format!("ФАЙЛ: копирую \"{}\" -> \"{}\" ({size} байт)", p.display(), dst.display()));
+            retry_busy(&format!("записать временную копию \"{}\"", tmp.display()), || fs::copy(&p, &tmp).map(|_| ())).map_err(|err| {
                 let _ = fs::remove_file(&tmp);
                 format!("файл занят или недоступен: {} ({err}). Закройте программу и повторите установку.", dst.display())
             })?;
-            retry_busy(|| fs::rename(&tmp, &dst)).map_err(|err| {
+            retry_busy(&format!("заменить \"{}\"", dst.display()), || fs::rename(&tmp, &dst)).map_err(|err| {
                 let _ = fs::remove_file(&tmp);
                 format!("не заменить файл {} ({err}). Возможно, программа запущена — закройте её и повторите.", dst.display())
             })?;
-            crate::download_log_line(&format!("ФАЙЛ: скопирован {} -> {}", p.display(), dst.display()));
+            crate::log_line(&format!("ФАЙЛ: заменён \"{}\" -> \"{}\" ({size} байт) — успешно", p.display(), dst.display()));
+            crate::download_log_line(&format!("ФАЙЛ: скопирован {} -> {} ({size} байт)", p.display(), dst.display()));
         }
     }
     Ok(())
@@ -772,7 +798,7 @@ fn install_self_binary(staged: &Path, target: &Path, live: &LiveRelease) -> Resu
     let tmp = parent.join(format!(".SiaSetup.new-{}.exe", std::process::id()));
     let _ = fs::remove_file(&tmp);
     crate::log_line(&format!("SiaSetup: подготовка новой копии \"{}\" -> \"{}\"; запущенный \"{}\"; подмена запущенного: {}", staged.display(), tmp.display(), current.display(), in_place));
-    if let Err(e) = retry_busy(|| fs::copy(staged, &tmp).map(|_| ())) {
+    if let Err(e) = retry_busy(&format!("записать новую копию SiaSetup \"{}\"", tmp.display()), || fs::copy(staged, &tmp).map(|_| ())) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("не подготовить новую копию SiaSetup.exe ({e})"));
     }
@@ -786,20 +812,20 @@ fn install_self_binary(staged: &Path, target: &Path, live: &LiveRelease) -> Resu
     if in_place {
         let old = old_copy_path(&current);
         if old.exists() {
-            let _ = retry_busy(|| fs::remove_file(&old));
+            let _ = retry_busy(&format!("удалить прежнюю копию SiaSetup \"{}\"", old.display()), || fs::remove_file(&old));
             if old.exists() {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("прежняя копия \"{}\" не удаляется — закройте её и повторите", old.display()));
             }
         }
         crate::log_line(&format!("САМООБНОВЛЕНИЕ: переименовываю запущенный файл \"{}\" -> \"{}\"", current.display(), old.display()));
-        if let Err(e) = retry_busy(|| fs::rename(&current, &old)) {
+        if let Err(e) = retry_busy(&format!("переименовать запущенный SiaSetup \"{}\" -> \"{}\"", current.display(), old.display()), || fs::rename(&current, &old)) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("не удалось переименовать запущенный SiaSetup.exe в .old ({e}); файлы не изменены"));
         }
-        if let Err(e) = retry_busy(|| fs::rename(&tmp, &current)) {
+        if let Err(e) = retry_busy(&format!("поставить новую копию SiaSetup \"{}\" на место \"{}\"", tmp.display(), current.display()), || fs::rename(&tmp, &current)) {
             crate::log_line(&format!("САМООБНОВЛЕНИЕ: не удалось поставить новый exe на место ({e}) — откатываю прежнюю копию"));
-            let rollback = retry_busy(|| fs::rename(&old, &current));
+            let rollback = retry_busy(&format!("откатить SiaSetup \"{}\" -> \"{}\"", old.display(), current.display()), || fs::rename(&old, &current));
             let _ = fs::remove_file(&tmp);
             match rollback {
                 Ok(()) => {
@@ -817,7 +843,7 @@ fn install_self_binary(staged: &Path, target: &Path, live: &LiveRelease) -> Resu
     }
 
     crate::log_line(&format!("УСТАНОВКА SiaSetup: ставлю проверенную копию \"{}\"", target.display()));
-    if let Err(e) = retry_busy(|| fs::rename(&tmp, target)) {
+    if let Err(e) = retry_busy(&format!("записать SiaSetup в \"{}\"", target.display()), || fs::rename(&tmp, target)) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("не записать SiaSetup.exe в \"{}\" ({e}); возможно, эта копия запущена — закройте её и повторите", target.display()));
     }
@@ -1313,6 +1339,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                 } else {
                     crate::log_line(&format!("УСТАНОВКА ФАЙЛОВ: {} -> \"{}\"", stage.display(), target.display()));
                     let target_exe = target.join(format!("{}.exe", card.id));
+                    crate::log_line(&format!("УСТАНОВКА ФАЙЛОВ: {} — проверяю процессы и службу цели \"{}\" перед заменой", card.id, target_exe.display()));
                     // Сначала останавливаем именно ту программу/службу, чей exe
                     // лежит в целевой папке. APK — обычный файл, его никто не держит.
                     let control = if card.is_apk() {
@@ -1351,6 +1378,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                         if e == CANCEL_ERR { return cancel_error(); }
                         return Err(msg);
                     }
+                    crate::log_line(&format!("УСТАНОВКА ФАЙЛОВ: {} — копирование из stage в целевую папку завершено без ошибок", card.id));
                     if card.is_apk() {
                         let apk = target.join(card.artifact_name());
                         let apk_size = fs::metadata(&apk).map(|m| m.len()).unwrap_or(0);

@@ -41,6 +41,15 @@ pub struct T {
     pub op_done: &'static str,
     pub browse_title: &'static str,
     pub busy_close: &'static str,
+    pub select_all: &'static str,
+    pub deselect_all: &'static str,
+    pub check_updates: &'static str,
+    pub log_button: &'static str,
+    pub log_window_title: &'static str,
+    pub log_hint: &'static str,
+    pub log_refresh: &'static str,
+    pub log_empty: &'static str,
+    pub log_read_error: &'static str,
 }
 
 pub fn t(l: Lang) -> &'static T {
@@ -92,6 +101,10 @@ static RU: T = T {
     op_check: "Проверка зависимостей…", op_download_dep: "Скачивание компонента", op_install_dep: "Установка компонента",
     op_download_prog: "Скачивание программы", op_verify: "Проверка SHA-256", op_extract: "Распаковка архива", op_copy: "Установка файлов", op_done: "Завершение",
     browse_title: "Выберите базовую папку установки", busy_close: "Идёт установка. Чтобы прервать её, нажмите «Стоп».",
+    select_all: "Выделить все", deselect_all: "Снять выделение", check_updates: "Проверить обновление программы",
+    log_button: "Журнал установщика", log_window_title: "SiaSetup — Журнал установщика",
+    log_hint: "Файл: {} · хранится только за текущий день", log_refresh: "Обновить",
+    log_empty: "Журнал пока пуст.", log_read_error: "Не удалось прочитать журнал: {}",
 };
 static EN: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · Website: https://siaplc.ru · Developer: Elena Me · https://vk.ru/siaplc · License: MIT",
@@ -111,6 +124,10 @@ static EN: T = T {
     op_check: "Checking dependencies…", op_download_dep: "Downloading component", op_install_dep: "Installing component",
     op_download_prog: "Downloading program", op_verify: "Verifying SHA-256", op_extract: "Extracting archive", op_copy: "Installing files", op_done: "Finishing",
     browse_title: "Choose the installation base folder", busy_close: "Installation is running. Press Stop to cancel it.",
+    select_all: "Select all", deselect_all: "Deselect all", check_updates: "Check for program updates",
+    log_button: "Installer log", log_window_title: "SiaSetup — Installer log",
+    log_hint: "File: {} · current day only", log_refresh: "Refresh",
+    log_empty: "The log is empty.", log_read_error: "Could not read the log: {}",
 };
 static ZH: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · 网站：https://siaplc.ru · 开发者：Elena Me · https://vk.ru/siaplc · 许可证：MIT",
@@ -130,6 +147,10 @@ static ZH: T = T {
     op_check: "正在检查依赖…", op_download_dep: "正在下载组件", op_install_dep: "正在安装组件",
     op_download_prog: "正在下载程序", op_verify: "正在校验 SHA-256", op_extract: "正在解压归档", op_copy: "正在安装文件", op_done: "正在收尾",
     browse_title: "选择安装基础文件夹", busy_close: "安装正在进行。要中止安装，请点击“停止”。",
+    select_all: "全选", deselect_all: "取消选择", check_updates: "检查程序更新",
+    log_button: "安装日志", log_window_title: "SiaSetup — 安装日志",
+    log_hint: "文件：{} · 仅保留当天", log_refresh: "刷新",
+    log_empty: "日志为空。", log_read_error: "无法读取日志：{}",
 };
 
 pub fn summary(lang: Lang, id: &str, original: &str) -> String {

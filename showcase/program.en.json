@@ -36,8 +36,12 @@
       "text": "The window opens maximized across the desktop without any manual action. The table fills the available height and width, and the Purpose column receives the extra width. Restore returns the normal window size."
     },
     {
-      "title": "Download log covers today only",
-      "text": "SiaSetup-download.log keeps technical records for the current local calendar day only. On the first write of a new day the file is completely cleared without archives, and its first line is the dated header \"=== SiaSetup log YYYY-MM-DD ===\". During the day it is appended, including restarts. The main SiaSetup.log continues to keep the program history."
+      "title": "Action bar and a separate log window",
+      "text": "Above the table are the buttons Deselect all, Select all and Check for program updates: the first two control the checkboxes and the third rechecks Sia Store and GitHub versions. The Program column is slightly narrower, giving its space to Purpose. A white-sheet icon in the header opens a separate modeless window that reads SiaSetup.log from the file; Refresh rereads it. Log text uses the Explanations role — 17/20 of the main font size. The status comment beside the Install button sits in a white card extending to the right edge of the form."
+    },
+    {
+      "title": "Both logs cover today only",
+      "text": "SiaSetup.log and SiaSetup-download.log keep records for the current local calendar day only and rotate independently. On the first write of a new day each file is completely cleared without archives, and its first line is the dated header \"=== SiaSetup log YYYY-MM-DD ===\". During the day the files are appended, including restarts; nothing accumulates from previous days."
     },
     {
       "title": "Installed column refreshes immediately",
@@ -69,7 +73,7 @@
     },
     {
       "title": "Two journals: operation and download",
-      "text": "SiaSetup.log describes how the program works: window, source checks, GitHub or Store selection, installation steps, self-update, user cancellation and result. The separate SiaSetup-download.log contains TLS/fallbacks, GitHub API and SHA256SUMS.txt, every link, size, progress, SHA-256, extraction and copied files. During installation the source and full URL are visible below the progress bar."
+      "text": "SiaSetup.log describes the installer step by step: window, source checks, GitHub or Store selection, installation steps, self-update, user cancellation and result. Before replacing files it records target PIDs, method 1/2 — graceful WM_CLOSE with a result for every window, then if needed method 2/2 — TerminateProcess with its HANDLE and error code. The target is matched by image name and full path, so a same-named copy in another folder is not touched. Every copied file is a separate line, and a busy file shows the attempt number, delay and successful retry. The separate SiaSetup-download.log contains TLS/fallbacks, GitHub API and SHA256SUMS.txt, every link, size, progress, SHA-256, extraction and copied files. During installation the source and full URL are visible below the progress bar."
     }
   ],
   "themes": [

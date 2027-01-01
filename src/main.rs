@@ -19,9 +19,6 @@ static SHARED: OnceLock<Mutex<AppState>> = OnceLock::new();
 static LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static DOWNLOAD_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
-/// Календарный день (локальное время), которому принадлежит текущий файл
-/// SiaSetup-download.log в этом процессе. При смене дня файл начинается заново.
-static DOWNLOAD_LOG_DAY: OnceLock<Mutex<String>> = OnceLock::new();
 
 pub fn shared() -> &'static Mutex<AppState> { SHARED.get().expect("state initialized before UI") }
 
@@ -62,24 +59,21 @@ fn log_starts_today(path: &std::path::Path, today: &str) -> bool {
     f.read_exact(&mut buf).is_ok() && buf[0] == b'[' && &buf[1..11] == today.as_bytes()
 }
 
-fn write_log(path: &std::path::Path, s: &str, rotate_daily: bool) {
+/// Оба журнала SiaSetup живут только за текущий локальный календарный день.
+/// Первая строка файла — его самая старая запись; новый день начинается с
+/// чистого листа без архивных копий. Проверка идёт по каждому файлу отдельно:
+/// основной журнал и журнал загрузок ротируются независимо.
+fn write_log(path: &std::path::Path, s: &str) {
     use std::io::Write;
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
     let mut fresh_day: Option<String> = None;
-    if rotate_daily {
-        let today = local_day_key();
-        let state = DOWNLOAD_LOG_DAY.get_or_init(|| Mutex::new(String::new()));
-        let mut active_day = state.lock().unwrap_or_else(|e| e.into_inner());
-        if *active_day != today {
-            // Тот же день после перезапуска — дописываем. Новый день (или старый
-            // накопленный файл) — очищаем. Внутри процесса смена дня также ловится.
-            if !log_starts_today(path, &today) {
-                let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path);
-                fresh_day = Some(today.clone());
-            }
-            *active_day = today;
-        }
+    let today = local_day_key();
+    if !log_starts_today(path, &today) {
+        // Тот же день после перезапуска — дописываем. Новый день (или старый
+        // накопленный файл) — очищаем. Внутри процесса смена дня также ловится.
+        let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path);
+        fresh_day = Some(today);
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let stamp = local_stamp();
@@ -95,8 +89,8 @@ fn write_log(path: &std::path::Path, s: &str, rotate_daily: bool) {
     }
 }
 
-/// Главный журнал: только работа самой программы.
-pub fn log_line(s: &str) { write_log(log_path(), s, false); }
+/// Главный журнал работы программы. Хранит записи только текущего дня.
+pub fn log_line(s: &str) { write_log(log_path(), s); }
 
 /// Отдельный журнал загрузчика: транспорт, GitHub/Store-запросы, ссылки,
 /// байты, прогресс, SHA-256, распаковка и скопированные артефакты.
@@ -104,9 +98,9 @@ pub fn download_log_path() -> &'static std::path::Path {
     DOWNLOAD_LOG_PATH.get_or_init(|| log_dir().join("SiaSetup-download.log"))
 }
 
-/// Технический журнал загрузок существует только за текущий локальный день:
+/// Технический журнал загрузок также существует только за текущий день:
 /// при первом запуске нового дня файл начинается с чистого листа.
-pub fn download_log_line(s: &str) { write_log(download_log_path(), s, true); }
+pub fn download_log_line(s: &str) { write_log(download_log_path(), s); }
 
 fn local_stamp() -> String {
     unsafe {

@@ -5,9 +5,9 @@ use crate::worker;
 use std::fs;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::{
@@ -40,6 +40,15 @@ const ID_BTN_STOP: i32 = 113;
 const ID_LOGO: i32 = 114;
 const ID_PROGRESS_FILE: i32 = 115;
 const ID_PROGRESS_FILE_LABEL: i32 = 116;
+const ID_BTN_LOG: i32 = 117;
+const ID_BTN_CLEAR: i32 = 118;
+const ID_BTN_SELECT_ALL: i32 = 119;
+const ID_BTN_CHECK: i32 = 120;
+const ID_LOG_TITLE: i32 = 201;
+const ID_LOG_HINT: i32 = 202;
+const ID_LOG_TEXT: i32 = 203;
+const ID_LOG_REFRESH: i32 = 204;
+const LIST_TOP: i32 = 132;
 
 const IDC_EDIT_MSG: u32 = 0x0143;
 const IDC_SET_MSG: u32 = 0x014E;
@@ -59,6 +68,7 @@ static UI_READY: AtomicBool = AtomicBool::new(false);
 /// Канонический прозрачный логотип SiaGlobe с сайта siaplc.ru (assets SiaGlobeNew).
 static LOGO_PNG: &[u8] = include_bytes!("../assets/sia-globe-logo.png");
 static GDIPLUS_TOKEN: OnceLock<usize> = OnceLock::new();
+static LOG_HWND: AtomicIsize = AtomicIsize::new(0);
 const WM_APP_CAPTURE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 4;
 const WM_APP_CAPTURE_DONE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 5;
 
@@ -86,6 +96,8 @@ struct Gdi {
     body: isize,
     small: isize,
     tiny: isize,
+    /// Текст журнала — роль «Пояснения»: 17/20 от основного кегля (18 → 15 logical px).
+    log: isize,
     bold: isize,
     bg: isize,
     white: isize,
@@ -101,6 +113,9 @@ static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 fn wide(s: &str) -> Vec<u16> { OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() }
 fn px(v: i32) -> i32 { (v as f64 * DPI.load(Ordering::Relaxed) as f64 / 96.0).round() as i32 }
+/// Шкала пояснений: при основном кегле 20 — 17, при 18 — 15. Размер
+/// вычисляется из основного, а не задаётся отдельным несвязанным числом.
+fn explanatory_px(base_px: i32) -> i32 { ((base_px as f32 * 17.0 / 20.0).round() as i32).max(1) }
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF { r as u32 | ((g as u32) << 8) | ((b as u32) << 16) }
 fn accent() -> COLORREF { rgb(232, 93, 0) }
 fn accent_hover() -> COLORREF { rgb(196, 78, 0) }
@@ -245,7 +260,8 @@ fn init_gdi(hwnd: HWND) -> Result<(), String> {
         };
         let checks = make_state_checks(dpi)?;
         let (logo, logo_x, logo_y, logo_size) = make_logo_bitmap(dpi)?;
-        let g = Gdi { title: mk(29, 700)?, body: mk(18, 400)?, small: mk(15, 400)?, tiny: mk(12, 600)?, bold: mk(19, 700)?, bg: CreateSolidBrush(bg_cream()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks, check_size: ((24.0 * dpi as f32 / 96.0).round() as i32).max(24), logo, logo_x, logo_y, logo_size };
+        let body_px = 18;
+        let g = Gdi { title: mk(29, 700)?, body: mk(body_px, 400)?, small: mk(15, 400)?, tiny: mk(12, 600)?, log: mk(explanatory_px(body_px), 400)?, bold: mk(19, 700)?, bg: CreateSolidBrush(bg_cream()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks, check_size: ((24.0 * dpi as f32 / 96.0).round() as i32).max(24), logo, logo_x, logo_y, logo_size };
         if g.bg == 0 || g.white == 0 { return Err("не создать кисти GDI".to_string()); }
         let _ = GDI.set(g);
     }
@@ -282,7 +298,14 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = create_child(hwnd, "STATIC", lang::bundle_title(lang_now, &bundle_profile), WS_CHILD | WS_VISIBLE, 0, ID_TITLE, g.title, px(96), px(16), px(1000), px(40))?;
     let _ = create_child(hwnd, "STATIC", tr.subtitle, WS_CHILD | WS_VISIBLE, 0, ID_SUBTITLE, g.body, px(98), px(57), px(900), px(28))?;
     let _ = create_child(hwnd, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, ID_LANG, g.body, w - px(196), px(22), px(166), px(300))?;
-    let list = create_child(hwnd, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE, ID_LIST, g.body, px(24), px(92), w - px(48), px(410))?;
+    // Иконка журнала в верхней панели: рисуется владельцем как белый лист
+    // с оранжевыми строками; рядом остаётся штатный выбор языка.
+    let _ = create_child(hwnd, "BUTTON", tr.log_button, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ID_BTN_LOG, g.body, w - px(196) - px(46), px(22), px(38), px(32))?;
+    // Панель действий над списком.
+    let _ = create_child(hwnd, "BUTTON", tr.deselect_all, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CLEAR, g.body, px(24), px(92), px(184), px(32))?;
+    let _ = create_child(hwnd, "BUTTON", tr.select_all, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_SELECT_ALL, g.body, px(216), px(92), px(144), px(32))?;
+    let _ = create_child(hwnd, "BUTTON", tr.check_updates, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CHECK, g.body, px(368), px(92), px(368), px(32))?;
+    let list = create_child(hwnd, "SysListView32", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER, WS_EX_CLIENTEDGE, ID_LIST, g.body, px(24), px(LIST_TOP), w - px(48), px(380))?;
     unsafe {
         // Чекбоксы рисует сама программа в NM_CUSTOMDRAW: так они крупные и строго по верхнему краю строки.
         SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as LPARAM);
@@ -290,7 +313,7 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         let row_metrics = ImageList_Create(1, px(58), ILC_COLOR32, 1, 1);
         SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, row_metrics as LPARAM);
     }
-    let cols = [(tr.col_program, px(400)), (tr.col_purpose, px(440)), (tr.col_stack, px(165)), (tr.col_version, px(104)), (tr.col_github, px(140)), (tr.col_installed, px(110)), (tr.col_maturity, px(85))];
+    let cols = [(tr.col_program, px(352)), (tr.col_purpose, px(488)), (tr.col_stack, px(165)), (tr.col_version, px(104)), (tr.col_github, px(140)), (tr.col_installed, px(110)), (tr.col_maturity, px(85))];
     for (i, (name, cx)) in cols.iter().enumerate() {
         let mut wtx = wide(name);
         let mut col = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT, fmt: LVCFMT_LEFT, cx: *cx, pszText: wtx.as_mut_ptr(), cchTextMax: 0, iSubItem: i as i32, ..Default::default() };
@@ -328,7 +351,10 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = edit;
     let _ = create_child(hwnd, "BUTTON", tr.change, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CHANGE, g.body, w - px(214), px(532), px(190), px(34))?;
     let _ = create_child(hwnd, "BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, ID_BTN_INSTALL, g.bold, px(24), px(590), px(280), px(46))?;
-    let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32, 0, ID_STATUS, g.body, px(322), px(586), w - px(346), px(56))?;
+    // Сам комментарий — owner-draw карточка: белый прямоугольник и текст
+    // рисуются одним контролом, поэтому подложка не может закрыть надпись,
+    // а при скрытых «Стоп»/«Повторить» карточка и текст идут до правого края.
+    let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | 0x0000_000D, 0, ID_STATUS, g.body, px(320), px(586), w - px(344), px(64))?;
     let retry = create_child(hwnd, "BUTTON", tr.retry, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_RETRY, g.body, w - px(200), px(590), px(174), px(38))?;
     unsafe { ShowWindow(retry, SW_HIDE); }
     let stop = create_child(hwnd, "BUTTON", tr.stop, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_STOP, g.body, w - px(200), px(590), px(174), px(38))?;
@@ -478,19 +504,25 @@ fn layout(hwnd: HWND) -> Result<(), String> {
     let mut rc: RECT = unsafe { std::mem::zeroed() };
     if unsafe { GetClientRect(hwnd, &mut rc) } == 0 { return Err("GetClientRect".to_string()); }
     let w = rc.right; let h = rc.bottom; let m = px(24);
-    let list_top = px(92);
+    let list_top = px(LIST_TOP);
     let list_h = (h - list_top - px(280)).max(px(160));
     let list = ctrl(hwnd, ID_LIST);
     unsafe { MoveWindow(list, m, list_top, w - 2 * m, list_h, 1); }
     // На развёрнутом окне (и на широком мониторе) таблица занимает всю ширину:
     // дополнительное место отдаём колонке «Для чего», где переносятся описания.
     let extra = (w - px(1502)).max(0);
-    let widths = [px(400), px(440) + extra, px(165), px(104), px(140), px(110), px(85)];
+    let widths = [px(352), px(488) + extra, px(165), px(104), px(140), px(110), px(85)];
     for (i, width) in widths.iter().enumerate() {
         unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, i, *width as LPARAM); }
     }
     let folder_y = list_top + list_h + px(14);
     unsafe {
+        // Правая группа шапки привязана к правому краю и при смене размера окна.
+        MoveWindow(ctrl(hwnd, ID_LANG), w - px(196), px(22), px(166), px(300), 1);
+        MoveWindow(ctrl(hwnd, ID_BTN_LOG), w - px(196) - px(46), px(22), px(38), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_BTN_CLEAR), m, px(92), px(184), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_BTN_SELECT_ALL), m + px(192), px(92), px(144), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_BTN_CHECK), m + px(344), px(92), px(368), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_PATH_LABEL), m, folder_y + px(4), px(180), px(26), 1);
         MoveWindow(ctrl(hwnd, ID_EDIT_PATH), m + px(184), folder_y, w - m - px(184) - px(214), px(34), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_CHANGE), w - m - px(196), folder_y, px(196), px(34), 1);
@@ -499,7 +531,14 @@ fn layout(hwnd: HWND) -> Result<(), String> {
         let retry_x = w - m - px(174);
         MoveWindow(ctrl(hwnd, ID_BTN_RETRY), retry_x, button_y + px(2), px(174), px(38), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_STOP), retry_x, button_y + px(2), px(174), px(38), 1);
-        MoveWindow(ctrl(hwnd, ID_STATUS), m + px(296), button_y - px(4), retry_x - px(12) - (m + px(296)), px(66), 1);
+        // Белая карточка комментария всегда доходит до правого края формы.
+        // При видимых «Стоп»/«Повторить» рисовальщик сам оставляет место под
+        // кнопкой только для текста; при скрытых кнопках текст занимает всю
+        // ширину (раньше он всегда резервировал 174 logical px впустую).
+        let panel_x = m + px(296);
+        let panel_y = button_y - px(4);
+        let panel_h = px(66);
+        MoveWindow(ctrl(hwnd, ID_STATUS), panel_x, panel_y, w - m - panel_x, panel_h, 1);
         MoveWindow(ctrl(hwnd, ID_PROGRESS), m, button_y + px(74), w - 2 * m, px(24), 1);
         MoveWindow(ctrl(hwnd, ID_PROGRESS_FILE_LABEL), m + px(2), button_y + px(100), w - 2 * m - px(4), px(26), 1);
         MoveWindow(ctrl(hwnd, ID_PROGRESS_FILE), m, button_y + px(128), w - 2 * m, px(20), 1);
@@ -593,13 +632,16 @@ fn status_text(s: &AppState, selected: usize) -> String {
 }
 
 use std::cell::Cell;
-thread_local! { static MAIN_HWND: Cell<isize> = const { Cell::new(0) }; }
+thread_local! {
+    static MAIN_HWND: Cell<isize> = const { Cell::new(0) };
+    static LAST_ACTION_RESERVED: Cell<bool> = const { Cell::new(false) };
+}
 
 fn refresh_ui(hwnd: HWND, update_texts: bool) {
     MAIN_HWND.with(|m| m.set(hwnd as isize));
-    let (installing, ready, lang_now, overall, programs, live, show_retry, cancel_requested, bundle_profile) = {
+    let (installing, ready, catalog_loading, lang_now, overall, programs, live, show_retry, cancel_requested, bundle_profile) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
-        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading, s.cancel_requested, s.bundle_profile.clone())
+        (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading, s.cancel_requested, s.bundle_profile.clone())
     };
     let tr = lang::t(lang_now);
     let selected = checked_rows(hwnd).len();
@@ -609,6 +651,10 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         EnableWindow(ctrl(hwnd, ID_LIST), (!installing) as i32);
         EnableWindow(ctrl(hwnd, ID_EDIT_PATH), (!installing) as i32);
         EnableWindow(ctrl(hwnd, ID_BTN_CHANGE), (!installing) as i32);
+        let catalog_commands = (!installing && !catalog_loading) as i32;
+        EnableWindow(ctrl(hwnd, ID_BTN_CLEAR), catalog_commands);
+        EnableWindow(ctrl(hwnd, ID_BTN_SELECT_ALL), catalog_commands);
+        EnableWindow(ctrl(hwnd, ID_BTN_CHECK), catalog_commands);
         let retry = ctrl(hwnd, ID_BTN_RETRY);
         set_text(retry, tr.retry);
         ShowWindow(retry, if show_retry { SW_SHOW } else { SW_HIDE });
@@ -633,7 +679,11 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         InvalidateRect(file_bar, std::ptr::null(), 1);
         InvalidateRect(btn, std::ptr::null(), 1);
         InvalidateRect(ctrl(hwnd, ID_LIST), std::ptr::null(), 0);
+        InvalidateRect(ctrl(hwnd, ID_STATUS), std::ptr::null(), 1);
     }
+    let reserve_action_button = installing || show_retry;
+    let action_area_changed = LAST_ACTION_RESERVED.with(|cell| cell.replace(reserve_action_button) != reserve_action_button);
+    if action_area_changed { unsafe { InvalidateRect(ctrl(hwnd, ID_STATUS), std::ptr::null(), 1); } }
     let (status, source_text) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         let _ = &live;
@@ -666,6 +716,10 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     set_text(ctrl(hwnd, ID_SUBTITLE), tr.subtitle);
     set_text(ctrl(hwnd, ID_PATH_LABEL), tr.folder);
     set_text(ctrl(hwnd, ID_BTN_CHANGE), tr.change);
+    set_text(ctrl(hwnd, ID_BTN_CLEAR), tr.deselect_all);
+    set_text(ctrl(hwnd, ID_BTN_SELECT_ALL), tr.select_all);
+    set_text(ctrl(hwnd, ID_BTN_CHECK), tr.check_updates);
+    set_text(ctrl(hwnd, ID_BTN_LOG), tr.log_button);
     let (programs, summaries, versions, github_versions, installed_versions) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         (s.manifest.programs.clone(),
@@ -764,6 +818,28 @@ fn update_maturity_tooltips(hwnd: HWND, lang_now: Lang) {
         };
         unsafe { SendMessageW(tooltip, TTM_ADDTOOLW, 0, &mut ti as *mut TTTOOLINFOW as LPARAM); }
     }
+    let log_button = ctrl(hwnd, ID_BTN_LOG);
+    if !log_button.is_null() {
+        texts.push(wide(lang::t(lang_now).log_button));
+        let text_ptr = texts.last_mut().map(|v| v.as_mut_ptr()).unwrap_or(std::ptr::null_mut());
+        let mut rr: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(log_button, &mut rr) };
+        let mut ti = TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd: log_button,
+            uId: 1,
+            rect: rr,
+            hinst: unsafe { GetModuleHandleW(std::ptr::null()) },
+            lpszText: text_ptr,
+            lParam: 0,
+            lpReserved: std::ptr::null_mut(),
+        };
+        unsafe {
+            SendMessageW(tooltip, TTM_DELTOOLW, 0, &mut ti as *mut TTTOOLINFOW as LPARAM);
+            SendMessageW(tooltip, TTM_ADDTOOLW, 0, &mut ti as *mut TTTOOLINFOW as LPARAM);
+        }
+    }
 }
 
 fn on_language_change(hwnd: HWND) {
@@ -771,11 +847,12 @@ fn on_language_change(hwnd: HWND) {
     let sel = unsafe { SendMessageW(combo, 0x0147, 0, 0) } as i32; // CB_GETCURSEL
     let new_lang = match sel { 1 => Lang::En, 2 => Lang::Zh, _ => Lang::Ru };
     { let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); s.lang = new_lang; }
+    crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбран язык интерфейса {new_lang:?}"));
     refresh_language_texts(hwnd, new_lang);
 }
 
-fn retry_catalog(hwnd: HWND) {
-    crate::log_line("ПОЛЬЗОВАТЕЛЬ: нажата кнопка «Повторить» — повторный запрос живого каталога Sia Store");
+fn reload_catalog(hwnd: HWND, action: &str) {
+    crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: {action} — повторный запрос живого каталога Sia Store и GitHub"));
     {
         let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         s.catalog_loading = true;
@@ -787,6 +864,43 @@ fn retry_catalog(hwnd: HWND) {
     }
     refresh_ui(hwnd, false);
     worker::start_catalog(hwnd as isize);
+}
+
+fn retry_catalog(hwnd: HWND) {
+    reload_catalog(hwnd, "нажата кнопка «Повторить»");
+}
+
+fn check_updates(hwnd: HWND) {
+    let (installing, loading) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.installing, s.catalog_loading)
+    };
+    if installing || loading {
+        crate::log_line("ПОЛЬЗОВАТЕЛЬ: «Проверить обновление программы» — команда пропущена, идёт установка или проверка каталога");
+        return;
+    }
+    reload_catalog(hwnd, "нажата кнопка «Проверить обновление программы»");
+}
+
+fn check_all_programs(hwnd: HWND, choice: bool) {
+    let (installing, loading) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.installing, s.catalog_loading)
+    };
+    if installing || loading {
+        return;
+    }
+    let (total, marked) = {
+        let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        for checked in s.checked.iter_mut() { *checked = choice; }
+        (s.checked.len(), s.checked.iter().filter(|v| **v).count())
+    };
+    crate::log_line(&format!(
+        "ПОЛЬЗОВАТЕЛЬ: {} — отмечено программ: {marked} из {total}",
+        if choice { "нажата кнопка «Выделить все»" } else { "нажата кнопка «Снять выделение»" }
+    ));
+    unsafe { InvalidateRect(ctrl(hwnd, ID_LIST), std::ptr::null(), 0); }
+    refresh_ui(hwnd, false);
 }
 
 fn browse_folder(hwnd: HWND) -> Option<String> {
@@ -823,6 +937,81 @@ fn draw_owner_button(d: *mut DRAWITEMSTRUCT) {
         let mut rc = d.rcItem;
         DrawTextW(d.hDC, buf.as_ptr(), len, &mut rc, 0x1 | 0x4 | 0x20); // CENTER | VCENTER | SINGLELINE
         SelectObject(d.hDC, old);
+    }
+}
+
+/// Белая карточка статуса рисуется одним owner-draw контролом вместе с
+/// текстом: подложка всегда доходит до правого края формы, а текст при
+/// скрытых «Стоп»/«Повторить» занимает всю ширину карточки.
+fn draw_status_panel(d: *mut DRAWITEMSTRUCT) {
+    let d = unsafe { &*d };
+    unsafe {
+        let brush = CreateSolidBrush(rgb(255, 255, 255));
+        let pen = CreatePen(PS_INSIDEFRAME, px(1).max(1), rgb(229, 221, 211));
+        let old_brush = SelectObject(d.hDC, brush as HGDIOBJ);
+        let old_pen = SelectObject(d.hDC, pen as HGDIOBJ);
+        RoundRect(d.hDC, d.rcItem.left, d.rcItem.top, d.rcItem.right, d.rcItem.bottom, px(10), px(10));
+        SelectObject(d.hDC, old_pen);
+        SelectObject(d.hDC, old_brush);
+        DeleteObject(pen as HGDIOBJ);
+        DeleteObject(brush as HGDIOBJ);
+
+        let parent = GetParent(d.hwndItem);
+        let reserved = if IsWindowVisible(ctrl(parent, ID_BTN_STOP)) != 0 || IsWindowVisible(ctrl(parent, ID_BTN_RETRY)) != 0 {
+            px(174) + px(12)
+        } else { 0 };
+        let mut text_rc = RECT {
+            left: d.rcItem.left + px(14),
+            top: d.rcItem.top + px(6),
+            right: d.rcItem.right - px(14) - reserved,
+            bottom: d.rcItem.bottom - px(4),
+        };
+        if text_rc.right > text_rc.left {
+            let mut buffer = [0u16; 8192];
+            let len = GetWindowTextW(d.hwndItem, buffer.as_mut_ptr(), buffer.len() as i32);
+            if len > 0 {
+                let old_font = SelectObject(d.hDC, gdi().body as HGDIOBJ);
+                SetBkMode(d.hDC, 1); // TRANSPARENT
+                SetTextColor(d.hDC, text_dark());
+                DrawTextW(d.hDC, buffer.as_ptr(), len, &mut text_rc, 0x10 | 0x800); // WORDBREAK | NOPREFIX
+                SelectObject(d.hDC, old_font);
+            }
+        }
+    }
+}
+
+/// Иконка верхней панели «Журнал установщика»: белый лист с фирменной
+/// оранжевой рамкой и строками. Отдельного файла иконы не требуется.
+fn draw_log_button(d: *mut DRAWITEMSTRUCT) {
+    let d = unsafe { &*d };
+    let selected = (d.itemState & 0x10) != 0; // ODS_SELECTED
+    unsafe {
+        let background = CreateSolidBrush(if selected { rgb(255, 232, 214) } else { rgb(255, 255, 255) });
+        let border = CreatePen(PS_INSIDEFRAME, px(1).max(1), accent());
+        let old_brush = SelectObject(d.hDC, background as HGDIOBJ);
+        let old_pen = SelectObject(d.hDC, border as HGDIOBJ);
+        RoundRect(d.hDC, d.rcItem.left, d.rcItem.top, d.rcItem.right, d.rcItem.bottom, px(8), px(8));
+        SelectObject(d.hDC, old_pen);
+        SelectObject(d.hDC, old_brush);
+        DeleteObject(border as HGDIOBJ);
+        DeleteObject(background as HGDIOBJ);
+
+        let cx = (d.rcItem.left + d.rcItem.right) / 2;
+        let cy = (d.rcItem.top + d.rcItem.bottom) / 2;
+        let width = px(17); let height = px(21);
+        let left = cx - width / 2; let top = cy - height / 2;
+        let ink = CreatePen(PS_SOLID, px(2).max(1), accent());
+        let old_pen = SelectObject(d.hDC, ink as HGDIOBJ);
+        let old_brush = SelectObject(d.hDC, GetStockObject(NULL_BRUSH));
+        RoundRect(d.hDC, left, top, left + width, top + height, px(3), px(3));
+        for row in 0..3 {
+            let y = top + px(5 + row * 4);
+            MoveToEx(d.hDC, left + px(4), y, std::ptr::null_mut());
+            LineTo(d.hDC, left + width - px(4), y);
+        }
+        SelectObject(d.hDC, old_brush);
+        SelectObject(d.hDC, old_pen);
+        DeleteObject(ink as HGDIOBJ);
     }
 }
 
@@ -1078,6 +1267,182 @@ fn capture_to_bmp(hwnd: HWND, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Текст из файла журнала в формате, который многострочный Win32 EDIT
+/// показывает с правильными переводами строк. Файл читается заново при
+/// каждом обновлении окна — это именно просмотр файла, а не снимок памяти.
+fn normalize_log_text(raw: &str) -> String {
+    let raw = raw.trim_start_matches('\u{feff}').replace('\0', "");
+    let mut out = String::with_capacity(raw.len() + raw.matches('\n').count());
+    for ch in raw.chars() {
+        match ch {
+            '\r' => {}
+            '\n' => out.push_str("\r\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn refresh_log_text(hwnd: HWND) {
+    let lang_now = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).lang };
+    let tr = lang::t(lang_now);
+    let path = crate::log_path().display().to_string();
+    set_text(hwnd, tr.log_window_title);
+    set_text(ctrl(hwnd, ID_LOG_TITLE), tr.log_window_title);
+    set_text(ctrl(hwnd, ID_LOG_HINT), &tr.log_hint.replacen("{}", &path, 1));
+    set_text(ctrl(hwnd, ID_LOG_REFRESH), tr.log_refresh);
+    let text = match fs::read(crate::log_path()) {
+        Ok(bytes) => {
+            let decoded = String::from_utf8_lossy(&bytes);
+            if decoded.trim().is_empty() { tr.log_empty.to_string() } else { normalize_log_text(&decoded) }
+        }
+        Err(e) => tr.log_read_error.replacen("{}", &e.to_string(), 1),
+    };
+    let edit = ctrl(hwnd, ID_LOG_TEXT);
+    let mut w = wide(&text);
+    unsafe {
+        SendMessageW(edit, WM_SETTEXT, 0, w.as_mut_ptr() as LPARAM);
+        // Открытый журнал показывает свежие записи внизу; читать старые
+        // можно обычной прокруткой и клавиатурой.
+        let len = text.encode_utf16().count();
+        SendMessageW(edit, EM_SETSEL, len, len as LPARAM);
+        SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+    }
+}
+
+fn build_log_controls(hwnd: HWND) -> Result<(), String> {
+    let lang_now = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).lang };
+    let tr = lang::t(lang_now);
+    let g = gdi();
+    let _ = create_child(hwnd, "STATIC", tr.log_window_title, WS_CHILD | WS_VISIBLE, 0, ID_LOG_TITLE, g.bold, px(24), px(18), px(780), px(32))?;
+    let _ = create_child(hwnd, "STATIC", "", WS_CHILD | WS_VISIBLE | SS_NOPREFIX_V as u32 | 0x4000, 0, ID_LOG_HINT, g.small, px(24), px(52), px(900), px(24))?;
+    let _ = create_child(hwnd, "BUTTON", tr.log_refresh, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_LOG_REFRESH, g.body, px(900), px(18), px(112), px(32))?;
+    let _ = create_child(
+        hwnd,
+        "EDIT",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL) as u32,
+        WS_EX_CLIENTEDGE,
+        ID_LOG_TEXT,
+        g.log,
+        px(24),
+        px(86),
+        px(960),
+        px(600),
+    )?;
+    refresh_log_text(hwnd);
+    Ok(())
+}
+
+fn layout_log(hwnd: HWND) -> Result<(), String> {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rc) } == 0 { return Err("GetClientRect журнала".to_string()); }
+    let w = rc.right; let h = rc.bottom; let m = px(24);
+    unsafe {
+        MoveWindow(ctrl(hwnd, ID_LOG_TITLE), m, px(18), (w - 2 * m - px(132)).max(px(120)), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_LOG_REFRESH), w - m - px(112), px(18), px(112), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_LOG_HINT), m, px(54), w - 2 * m, px(24), 1);
+        MoveWindow(ctrl(hwnd, ID_LOG_TEXT), m, px(88), (w - 2 * m).max(px(120)), (h - px(88) - m).max(px(80)), 1);
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn log_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => match build_log_controls(hwnd) {
+            Ok(()) => { let _ = layout_log(hwnd); 0 }
+            Err(e) => {
+                let text = wide(&format!("SiaSetup: не удалось создать окно журнала: {e}"));
+                MessageBoxW(hwnd, text.as_ptr(), wide("SiaSetup").as_ptr(), MB_OK | MB_ICONERROR);
+                -1
+            }
+        },
+        WM_SIZE => { let _ = layout_log(hwnd); 0 }
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as i32;
+            let code = ((wparam >> 16) & 0xffff) as u32;
+            if id == ID_LOG_REFRESH && code == BN_CLICKED {
+                crate::log_line("ЖУРНАЛ: пользователь обновил содержимое окна из файла");
+                refresh_log_text(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            let child = lparam as HWND;
+            let id = unsafe { GetDlgCtrlID(child) };
+            unsafe {
+                if id == ID_LOG_TEXT {
+                    SetBkMode(hdc, 2); // OPAQUE
+                    SetBkColor(hdc, rgb(255, 255, 255));
+                    SetTextColor(hdc, text_dark());
+                    return gdi().white as LRESULT;
+                }
+                SetBkMode(hdc, 1);
+                SetTextColor(hdc, if id == ID_LOG_TITLE { accent() } else { text_dark() });
+            }
+            gdi().bg as LRESULT
+        }
+        WM_CLOSE => { unsafe { DestroyWindow(hwnd) }; 0 }
+        WM_DESTROY => {
+            let _ = LOG_HWND.compare_exchange(hwnd as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Открыть отдельное немодальное окно журнала. Если оно уже открыто,
+/// показываем его и перечитываем файл, а не плодим копии.
+fn open_log_window(owner: HWND) {
+    let existing = LOG_HWND.load(Ordering::Relaxed);
+    if existing != 0 && unsafe { IsWindow(existing as HWND) } != 0 {
+        let h = existing as HWND;
+        refresh_log_text(h);
+        unsafe {
+            ShowWindow(h, SW_SHOWNORMAL);
+            SetForegroundWindow(h);
+        }
+        return;
+    }
+    let (lang_now, title, class_name, hinst) = {
+        let lang_now = crate::shared().lock().unwrap_or_else(|e| e.into_inner()).lang;
+        (lang_now, wide(&lang::t(lang_now).log_window_title), wide("SiaSetupLogWindow"), unsafe { GetModuleHandleW(std::ptr::null()) })
+    };
+    let _ = lang_now;
+    let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    let mut rc = RECT { left: 0, top: 0, right: px(1064), bottom: px(740) };
+    unsafe { AdjustWindowRectEx(&mut rc, style, 0, 0); }
+    let ww = rc.right - rc.left; let wh = rc.bottom - rc.top;
+    let (x, y) = unsafe {
+        let mut owner_rc: RECT = std::mem::zeroed();
+        if GetWindowRect(owner, &mut owner_rc) == 0 {
+            ((GetSystemMetrics(SM_CXSCREEN) - ww).max(0) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh).max(0) / 2)
+        } else {
+            let x = (owner_rc.left + (owner_rc.right - owner_rc.left - ww) / 2).max(0);
+            let y = (owner_rc.top + (owner_rc.bottom - owner_rc.top - wh) / 2).max(0);
+            (x, y)
+        }
+    };
+    let hwnd = unsafe {
+        CreateWindowExW(WS_EX_APPWINDOW, class_name.as_ptr(), title.as_ptr(), style, x, y, ww, wh, owner, std::ptr::null_mut(), hinst, std::ptr::null())
+    };
+    if hwnd.is_null() {
+        let code = unsafe { GetLastError() };
+        crate::log_line(&format!("ЖУРНАЛ: не удалось открыть отдельное окно — код Win32 {code}"));
+        return;
+    }
+    LOG_HWND.store(hwnd as isize, Ordering::Relaxed);
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+    crate::log_line(&format!("ЖУРНАЛ: открыто отдельное окно просмотра файла \"{}\"", crate::log_path().display()));
+    refresh_log_text(hwnd);
+}
+
 pub fn run_ui() -> Result<(), String> {
     crate::log_line("run_ui: начало");
     unsafe {
@@ -1095,6 +1460,12 @@ pub fn run_ui() -> Result<(), String> {
             hbrBackground: brush_bg, lpszMenuName: std::ptr::null(), lpszClassName: class_name.as_ptr(),
         };
         if unsafe { RegisterClassW(&wc) } == 0 { return Err("RegisterClassW не удался".to_string()); }
+        let log_class_name = wide("SiaSetupLogWindow");
+        let log_wc = WNDCLASSW {
+            style: 0, lpfnWndProc: Some(log_wndproc), cbClsExtra: 0, cbWndExtra: 0, hInstance: hinst, hIcon: std::ptr::null_mut(), hCursor: cursor,
+            hbrBackground: brush_bg, lpszMenuName: std::ptr::null(), lpszClassName: log_class_name.as_ptr(),
+        };
+        if unsafe { RegisterClassW(&log_wc) } == 0 { return Err("RegisterClassW журнала не удался".to_string()); }
     }
     let class_name = wide("SiaSetupWindow");
     let title = wide(&lang::window_title(initial_lang, &initial_profile));
@@ -1168,11 +1539,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 0
             } else if id == ID_BTN_CHANGE && code == BN_CLICKED {
-                if let Some(path) = browse_folder(hwnd) { set_text(ctrl(hwnd, ID_EDIT_PATH), &path); }
+                if let Some(path) = browse_folder(hwnd) {
+                    crate::log_line(&format!("ПОЛЬЗОВАТЕЛЬ: выбрана папка установки \"{path}\""));
+                    set_text(ctrl(hwnd, ID_EDIT_PATH), &path);
+                }
                 0
             } else if id == ID_BTN_INSTALL && code == BN_CLICKED { start_install(hwnd); 0 }
             else if id == ID_BTN_STOP && code == BN_CLICKED { request_cancel(hwnd); 0 }
             else if id == ID_BTN_RETRY && code == BN_CLICKED { retry_catalog(hwnd); 0 }
+            else if id == ID_BTN_CLEAR && code == BN_CLICKED { check_all_programs(hwnd, false); 0 }
+            else if id == ID_BTN_SELECT_ALL && code == BN_CLICKED { check_all_programs(hwnd, true); 0 }
+            else if id == ID_BTN_CHECK && code == BN_CLICKED { check_updates(hwnd); 0 }
+            else if id == ID_BTN_LOG && code == BN_CLICKED { open_log_window(hwnd); 0 }
             else if id == ID_LANG && code == CBN_SELCHANGE { on_language_change(hwnd); 0 }
             else { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -1201,10 +1579,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_DRAWITEM => { draw_owner_button(lparam as *mut DRAWITEMSTRUCT); 0 }
+        WM_DRAWITEM => {
+            let d = lparam as *mut DRAWITEMSTRUCT;
+            let ctl = if d.is_null() { 0 } else { unsafe { (*d).CtlID } };
+            if ctl == ID_BTN_INSTALL as u32 { draw_owner_button(d); }
+            else if ctl == ID_STATUS as u32 { draw_status_panel(d); }
+            else if ctl == ID_BTN_LOG as u32 { draw_log_button(d); }
+            0
+        }
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC; let child = lparam as HWND;
-            unsafe { SetBkMode(hdc, 1); SetTextColor(hdc, if GetDlgCtrlID(child) == ID_TITLE { accent() } else { text_dark() }); }
+            let id = unsafe { GetDlgCtrlID(child) };
+            unsafe { SetBkMode(hdc, 1); SetTextColor(hdc, if id == ID_TITLE { accent() } else { text_dark() }); }
             gdi().bg as LRESULT
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
