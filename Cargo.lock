@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "SiaSetup"
-version = "0.1.69"
+version = "0.1.70"
 dependencies = [
  "crc32fast",
  "flate2",

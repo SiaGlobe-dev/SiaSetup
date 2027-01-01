@@ -716,7 +716,7 @@ fn refresh_column_headers(hwnd: HWND, lang_now: Lang) {
 fn catalog_row_versions(s: &AppState, p: &crate::model::ProgramCard) -> (String, String, bool) {
     let store = s.live.get(&p.id).map(|l| l.version.clone());
     let github = s.github.get(&p.id).and_then(|g| g.offer()).map(|o| o.version.clone());
-    let mismatch = versions_differ(store.as_deref(), github.as_deref());
+    let mismatch = s.catalog_mismatch(p);
     (store.unwrap_or_else(|| p.snapshot.version.clone()), github.unwrap_or_else(|| "—".to_string()), mismatch)
 }
 
@@ -741,7 +741,9 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     };
     let list = ctrl(hwnd, ID_LIST);
     for (i, p) in programs.iter().enumerate() {
+        set_subitem(list, i as i32, 0, &p.display_name());
         set_subitem(list, i as i32, 1, &summaries[i]);
+        set_subitem(list, i as i32, 2, &p.stack);
         set_subitem(list, i as i32, 3, &versions[i]);
         set_subitem(list, i as i32, 4, &github_versions[i]);
         set_subitem(list, i as i32, 5, &check_marks[i]);
@@ -753,21 +755,21 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
 }
 
 fn apply_live_catalog(hwnd: HWND) {
-    let (programs, versions, github_versions, check_marks) = {
-        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
-        let catalog = s.manifest.programs.iter().map(|p| catalog_row_versions(&s, p)).collect::<Vec<_>>();
-        (s.manifest.programs.clone(),
-         catalog.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
-         catalog.iter().map(|v| v.1.clone()).collect::<Vec<_>>(),
-         catalog.iter().map(|v| if v.2 { "?".to_string() } else { String::new() }).collect::<Vec<_>>())
+    let (lang_now, attention) = {
+        let mut s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        s.prioritize_catalog_mismatches();
+        let attention: Vec<String> = s.manifest.programs.iter()
+            .filter(|p| s.catalog_mismatch(p))
+            .map(|p| p.id.clone())
+            .collect();
+        (s.lang, attention)
     };
-    let list = ctrl(hwnd, ID_LIST);
-    for (i, p) in programs.iter().enumerate() {
-        let _ = p;
-        set_subitem(list, i as i32, 3, &versions[i]);
-        set_subitem(list, i as i32, 4, &github_versions[i]);
-        set_subitem(list, i as i32, 5, &check_marks[i]);
+    if !attention.is_empty() {
+        crate::log_line(&format!("КАТАЛОГ: в начале списка расхождения Store/GitHub: {}", attention.join(", ")));
     }
+    // После перестановки переписываем строки целиком: имя, стек, версии, знак
+    // сверки, установленная версия и готовность уже принадлежат своим программам.
+    refresh_language_texts(hwnd, lang_now);
     apply_smart_defaults(hwnd);
     refresh_ui(hwnd, false);
 }
