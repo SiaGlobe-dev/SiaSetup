@@ -337,6 +337,19 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--after-auto-self-update") {
+        log_line(&format!("АВТООБНОВЛЕНИЕ: это автоматически перезапущенная версия {} — продолжаю обычный запуск", env!("CARGO_PKG_VERSION")));
+    }
+    // Самообновление — первая сетевая операция обычного запуска, до окна и
+    // до каталога выбранного комплекта. Спрашиваем сайт Sia Store, а не GitHub.
+    match worker::auto_self_update_on_startup() {
+        Ok(true) => {
+            log_line("АВТООБНОВЛЕНИЕ: текущий процесс передал запуск новой версии и завершается");
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => log_line(&format!("АВТООБНОВЛЕНИЕ: первоочередная проверка себя не удалась — {e}; продолжаю запуск установленной версии {}", env!("CARGO_PKG_VERSION"))),
+    }
     log_line(&format!("старт GUI {} lang={:?}", env!("CARGO_PKG_VERSION"), shared().lock().unwrap_or_else(|e| e.into_inner()).lang));
     if let Err(e) = ui::run_ui() {
         log_line(&format!("ошибка UI: {e}"));

@@ -386,7 +386,7 @@ mod tests {
             schema: "sia.setup.manifest/1".to_string(), bundle_id: "test".to_string(),
             store: StoreInfo { catalog_url: String::new(), schema_version: 1 },
             default_install_dir: String::new(),
-            programs: vec![card("SiaSetup"), card("SiaBlank"), card("SiaEdit")],
+            programs: vec![card("SiaSetup"), card("SiaBlank"), card("SiaEdit"), card("SiaPLC-FBD-Mini")],
             dependencies: BTreeMap::new(),
         };
         let mut dirs = BTreeMap::new();
@@ -403,9 +403,9 @@ mod tests {
         assert!(state.live.is_empty() && state.github.is_empty());
         assert!(state.install_dir.is_empty());
         assert!(!state.catalog_loading, "до выбора комплекта каталог не загружается");
-        assert_eq!(state.full_manifest.programs.len(), 3, "полный манифест сохранён для будущих наборов");
+        assert_eq!(state.full_manifest.programs.len(), 4, "полный манифест сохранён для будущих наборов");
         assert_eq!(state.switch_bundle("sys").as_deref(), Some(r"C:\packs\sys"));
-        assert_eq!(ids(&state), ["SiaSetup", "SiaBlank"]);
+        assert_eq!(ids(&state), ["SiaBlank"], "SiaSetup не показывается строкой программы");
         assert_eq!(state.install_dir, r"C:\packs\sys");
 
         // Каталог ещё грузится: переключать набор нельзя.
@@ -416,21 +416,22 @@ mod tests {
         state.install_dir = r"C:\my\custom-system-dir".to_string();
 
         assert_eq!(state.switch_bundle("user").as_deref(), Some(r"C:\packs\user"));
-        assert_eq!(ids(&state), ["SiaSetup", "SiaEdit"]);
+        assert_eq!(ids(&state), ["SiaEdit"]);
         assert_eq!(state.install_dir, r"C:\packs\user");
         assert_eq!(state.bundle_dirs["sys"], r"C:\my\custom-system-dir");
         assert!(state.live.is_empty() && state.github.is_empty(), "каталог старого набора не должен показываться новому");
         assert!(state.catalog_loading);
-        assert_eq!(state.checked, [false, true], "SiaSetup на первой строке, остальные отмечены");
+        assert_eq!(state.checked, [true], "выбранные программы набора отмечены");
 
         state.catalog_loading = false;
         assert_eq!(state.switch_bundle("sys").as_deref(), Some(r"C:\my\custom-system-dir"));
-        assert_eq!(ids(&state), ["SiaSetup", "SiaBlank"]);
+        assert_eq!(ids(&state), ["SiaBlank"]);
         assert_eq!(state.bundle_dirs["user"], r"C:\packs\user");
         assert!(state.switch_bundle("base").is_none(), "base — алиас plc, но переключение по нему в интерфейсе не предлагается");
         state.catalog_loading = false;
         assert_eq!(state.switch_bundle("base").as_deref(), Some(r"C:\packs\plc"));
-        assert!(state.manifest.programs.iter().all(|p| p.id == "SiaSetup"), "plc-набор без SiaPLC-программ содержит только сам установщик");
+        assert_eq!(ids(&state), ["SiaPLC-FBD-Mini"], "plc-набор показывает только программы, не сам установщик");
+        assert!(state.manifest.programs.iter().all(|p| p.id != "SiaSetup"));
 
         state.catalog_loading = false;
         assert_eq!(state.switch_bundle(BUNDLE_NONE).as_deref(), Some(""));

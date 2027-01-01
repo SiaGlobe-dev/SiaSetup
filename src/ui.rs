@@ -46,6 +46,7 @@ const ID_BTN_SELECT_ALL: i32 = 119;
 const ID_BTN_CHECK: i32 = 120;
 const ID_BUNDLE_LABEL: i32 = 121;
 const ID_BUNDLE: i32 = 122;
+const ID_SELF_VERSION: i32 = 123;
 const ID_LOG_TITLE: i32 = 201;
 const ID_LOG_HINT: i32 = 202;
 const ID_LOG_TEXT: i32 = 203;
@@ -61,6 +62,7 @@ static CAPTURE_PATH: OnceLock<String> = OnceLock::new();
 static CAPTURE_DELAY_MS: AtomicU32 = AtomicU32::new(4000);
 static CAPTURE_DONE: AtomicBool = AtomicBool::new(false);
 static TOOLTIPS: OnceLock<isize> = OnceLock::new();
+static SELF_VERSION_BRUSH: OnceLock<isize> = OnceLock::new();
 static TOOLTIP_TEXTS: OnceLock<std::sync::Mutex<Vec<Vec<u16>>>> = OnceLock::new();
 static UI_TEST: OnceLock<(String, Vec<String>)> = OnceLock::new();
 static TEST_STARTED: AtomicBool = AtomicBool::new(false);
@@ -123,6 +125,8 @@ fn accent() -> COLORREF { rgb(232, 93, 0) }
 fn accent_hover() -> COLORREF { rgb(196, 78, 0) }
 fn text_dark() -> COLORREF { rgb(36, 27, 20) }
 fn bg_cream() -> COLORREF { rgb(251, 246, 240) }
+fn self_version_text() -> COLORREF { rgb(19, 107, 58) }
+fn self_version_bg() -> COLORREF { rgb(228, 245, 233) }
 
 fn set_text(hwnd: HWND, s: &str) {
     let w = wide(s);
@@ -360,6 +364,9 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = create_child(hwnd, "BUTTON", tr.deselect_all, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CLEAR, g.body, px(24), px(92), px(184), px(32))?;
     let _ = create_child(hwnd, "BUTTON", tr.select_all, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_SELECT_ALL, g.body, px(216), px(92), px(144), px(32))?;
     let _ = create_child(hwnd, "BUTTON", tr.check_updates, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CHECK, g.body, px(368), px(92), px(368), px(32))?;
+    // Рядом с кнопкой обновления всегда видна установленная версия SiaSetup.
+    // Цветную плашку рисует сама форма в WM_CTLCOLORSTATIC.
+    let _ = create_child(hwnd, "STATIC", &lang::self_version_label(lang_now), WS_CHILD | WS_VISIBLE | 0x0000_0001 | 0x0000_0200 | SS_NOPREFIX_V as u32, 0, ID_SELF_VERSION, g.bold, px(752), px(92), px(440), px(32))?;
     // Над списком программ — собственный список наборов одного SiaSetup.exe.
     let _ = create_child(hwnd, "STATIC", tr.bundle_label, WS_CHILD | WS_VISIBLE, 0, ID_BUNDLE_LABEL, g.body, px(24), px(133), px(158), px(28))?;
     let _ = create_child(hwnd, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, ID_BUNDLE, g.body, px(186), px(128), px(700), px(300))?;
@@ -562,6 +569,7 @@ fn layout(hwnd: HWND) -> Result<(), String> {
         MoveWindow(ctrl(hwnd, ID_BTN_CLEAR), m, px(92), px(184), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_SELECT_ALL), m + px(192), px(92), px(144), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_CHECK), m + px(344), px(92), px(368), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_SELF_VERSION), m + px(344) + px(368) + px(16), px(92), px(440), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BUNDLE_LABEL), m, px(133), px(156), px(28), 1);
         MoveWindow(ctrl(hwnd, ID_BUNDLE), m + px(160), px(128), px(700).min(w - 2 * m - px(160)), px(300), 1);
         MoveWindow(ctrl(hwnd, ID_PATH_LABEL), m, folder_y + px(4), px(180), px(26), 1);
@@ -778,6 +786,7 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     set_text(ctrl(hwnd, ID_BTN_CLEAR), tr.deselect_all);
     set_text(ctrl(hwnd, ID_BTN_SELECT_ALL), tr.select_all);
     set_text(ctrl(hwnd, ID_BTN_CHECK), tr.check_updates);
+    set_text(ctrl(hwnd, ID_SELF_VERSION), &lang::self_version_label(lang_now));
     set_text(ctrl(hwnd, ID_BTN_LOG), tr.log_button);
     let (programs, summaries, versions, github_versions, check_marks, installed_versions) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
@@ -1733,6 +1742,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC; let child = lparam as HWND;
             let id = unsafe { GetDlgCtrlID(child) };
+            if id == ID_SELF_VERSION {
+                let brush = *SELF_VERSION_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(self_version_bg()) as isize });
+                unsafe { SetBkMode(hdc, 2); SetBkColor(hdc, self_version_bg()); SetTextColor(hdc, self_version_text()); }
+                return brush as LRESULT;
+            }
             unsafe { SetBkMode(hdc, 1); SetTextColor(hdc, if id == ID_TITLE { accent() } else { text_dark() }); }
             gdi().bg as LRESULT
         }

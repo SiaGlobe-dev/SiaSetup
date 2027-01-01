@@ -16,6 +16,7 @@ pub struct T {
     pub bundle_label: &'static str,
     pub bundle_placeholder: &'static str,
     pub bundle_hint: &'static str,
+    pub self_version: &'static str,
     pub folder: &'static str,
     pub change: &'static str,
     pub retry: &'static str,
@@ -87,6 +88,10 @@ pub fn window_title(l: Lang, profile: &str) -> String {
     if matches!(profile, "base" | "" | "none") { base } else { format!("{} — {}", bundle_title(l, profile), base) }
 }
 
+pub fn self_version_label(l: Lang) -> String {
+    t(l).self_version.replacen("{}", env!("CARGO_PKG_VERSION"), 1)
+}
+
 static RU: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · Сайт: https://siaplc.ru · Разработчик: Elena Me · https://vk.ru/siaplc · Лицензия: MIT",
     subtitle: "Автономный установщик · загрузка с GitHub, резерв — Sia Store",
@@ -94,6 +99,7 @@ static RU: T = T {
     bundle_label: "Комплект:", folder: "Папка установки:", change: "Изменить...", retry: "Повторить", install: "Установить выбранные ({})", installing: "Установка...",
     bundle_placeholder: "Укажите комплект программ",
     bundle_hint: "Укажите комплект программ — SiaSetup проверит доступные версии и папку установки.",
+    self_version: "SiaSetup · установлена версия {}",
     stop: "Стоп", stopping: "Останавливаю установку…", cancelled: "Установка остановлена пользователем. Временные загрузки удалены; можно изменить выбор и запустить снова.",
     checking: "Проверяю актуальные версии на GitHub и в Sia Store…",
     catalog_error: "Каталог Sia Store недоступен — установка заблокирована. Проверьте сеть и нажмите «Повторить».",
@@ -119,6 +125,7 @@ static EN: T = T {
     bundle_label: "Bundle:", folder: "Install folder:", change: "Browse...", retry: "Retry", install: "Install selected ({})", installing: "Installing...",
     bundle_placeholder: "Select a program bundle",
     bundle_hint: "Select a program bundle — SiaSetup will check available versions and the installation folder.",
+    self_version: "SiaSetup · installed version {}",
     stop: "Stop", stopping: "Stopping installation…", cancelled: "Installation stopped by the user. Temporary downloads were removed; you can change the selection and start again.",
     checking: "Checking current versions on GitHub and in Sia Store…",
     catalog_error: "The Sia Store catalogue is unavailable — installation is locked. Check the network and press Retry.",
@@ -144,6 +151,7 @@ static ZH: T = T {
     bundle_label: "套件：", folder: "安装文件夹：", change: "更改...", retry: "重试", install: "安装所选 ({})", installing: "正在安装...",
     bundle_placeholder: "请选择程序套件",
     bundle_hint: "请选择程序套件 — SiaSetup 将检查可用版本和安装文件夹。",
+    self_version: "SiaSetup · 已安装版本 {}",
     stop: "停止", stopping: "正在停止安装…", cancelled: "用户已停止安装。临时下载已删除；可以更改选择后重新开始。",
     checking: "正在检查 GitHub 和 Sia Store 中的最新版本…",
     catalog_error: "无法访问 Sia Store 目录，安装已锁定。请检查网络并点击“重试”。",

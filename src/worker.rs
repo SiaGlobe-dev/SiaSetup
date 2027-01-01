@@ -256,6 +256,107 @@ pub fn fetch_live() -> Result<LiveCatalog, String> {
     Ok(LiveCatalog { store: out, github })
 }
 
+/// Взять из уже полученного programs.json только карточку SiaSetup.
+/// Отдельный путь нужен автообновлению: оно не ждёт GitHub и не тянет
+/// каталог выбранного пользователем комплекта.
+fn self_release_from_site_catalog(v: &serde_json::Value, schema: u32, self_exe: &str) -> Result<LiveRelease, String> {
+    let got_schema = v.get("schema_version").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    if got_schema != schema { return Err(format!("programs.json: schema_version {got_schema}, ожидалась {schema}")); }
+    let arr = v.get("programs").and_then(|x| x.as_array()).ok_or("в programs.json нет массива programs")?;
+    let e = arr.iter().find(|x| x.get("id").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case("SiaSetup")).unwrap_or(false))
+        .ok_or("в живом каталоге нет программы SiaSetup")?;
+    let channel = e.get("channel").and_then(|x| x.as_str()).unwrap_or("");
+    let downloadable = e.get("downloadable").and_then(|x| x.as_bool()).unwrap_or(false);
+    if channel != "release" || !downloadable { return Err("SiaSetup: в Store нет доступного release".to_string()); }
+    let version = e.get("version").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let mut url = e.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let mut sha256 = e.get("sha256").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    let mut size = e.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+    if let Some(f) = e.get("files").and_then(|x| x.as_array()).and_then(|a| a.iter().find(|f| {
+        f.get("name").and_then(|v| v.as_str()).map(|n| n.eq_ignore_ascii_case(self_exe)).unwrap_or(false)
+    })) {
+        url = f.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        sha256 = f.get("sha256").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        size = f.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+    }
+    if version.is_empty() || !url.starts_with("https://siaplc.ru/") || sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) || size == 0 {
+        return Err("SiaSetup: неполные или недостоверные данные релиза на сайте Sia Store".to_string());
+    }
+    Ok(LiveRelease { version, url, sha256, size })
+}
+
+/// Первый и единственный запрос автообновления — к сайту Sia Store.
+/// GitHub для проверки самого установщика не опрашивается: сайт быстрее.
+fn fetch_self_release_from_site() -> Result<LiveRelease, String> {
+    let (url, schema, self_exe) = {
+        let s = lock();
+        let self_exe = s.full_manifest.programs.iter().find(|p| p.id == "SiaSetup").map(|p| p.source_exe_name()).unwrap_or_else(|| "SiaSetup.exe".to_string());
+        (s.full_manifest.store.catalog_url.clone(), s.full_manifest.store.schema_version, self_exe)
+    };
+    let started = Instant::now();
+    crate::log_line(&format!("АВТООБНОВЛЕНИЕ: первый запрос — сайт Sia Store, GET {url}"));
+    crate::download_log_line(&format!("АВТООБНОВЛЕНИЕ: GET {url} (только сайт, GitHub не опрашивается)"));
+    let bytes = winhttp::get_bytes(&url, 2 * 1024 * 1024).map_err(|e| format!("сайт Sia Store: {e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("живой programs.json не разобран: {e}"))?;
+    let live = self_release_from_site_catalog(&v, schema, &self_exe)?;
+    crate::log_line(&format!("АВТООБНОВЛЕНИЕ: сайт ответил за {} мс — SiaSetup {}, {} байт, SHA-256 {}", started.elapsed().as_millis(), live.version, live.size, live.sha256));
+    crate::download_log_line(&format!("АВТООБНОВЛЕНИЕ: сайт — SiaSetup {} по URL {}, SHA-256 {}, размер {}", live.version, live.url, live.sha256, live.size));
+    Ok(live)
+}
+
+/// Обязательная самопроверка до создания окна. Если сайт предлагает версию
+/// новее запущенной, проверенный exe сразу заменяет текущий, запускается новая
+/// версия, а старый процесс завершает запуск. Ошибка сети или загрузки не
+/// блокирует работу: текущая версия продолжает запуск и пишет причину в журнал.
+pub fn auto_self_update_on_startup() -> Result<bool, String> {
+    let current_version = env!("CARGO_PKG_VERSION");
+    crate::log_line(&format!("АВТООБНОВЛЕНИЕ: старт проверки SiaSetup {current_version}; приоритет — сайт Sia Store"));
+    let live = fetch_self_release_from_site()?;
+    if version_cmp(&live.version, current_version) <= 0 {
+        crate::log_line(&format!("АВТООБНОВЛЕНИЕ: установленная версия {current_version} актуальна, новая не требуется"));
+        return Ok(false);
+    }
+    crate::log_line(&format!("АВТООБНОВЛЕНИЕ: на сайте {} новее установленной {} — начинаю первоочередное обновление себя", live.version, current_version));
+    let card = {
+        let s = lock();
+        s.full_manifest.programs.iter().find(|p| p.id == "SiaSetup").cloned()
+    }.ok_or_else(|| "во вшитом манифесте нет карточки SiaSetup".to_string())?;
+    let current = std::env::current_exe().map_err(|e| format!("не определить путь запущенного SiaSetup: {e}"))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("SiaSetup-autoupdate-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&tmp).map_err(|e| format!("не создать временную папку автообновления {}: {e}", tmp.display()))?;
+    let launched = (|| -> Result<u32, String> {
+        let target = current.clone();
+        let staged_exe_name = card.target_rel();
+        let download_path = tmp.join(&staged_exe_name);
+        let stage = tmp.join("stage-SiaSetup");
+        let staged_ver = prepare_program_archive(0, 1, 1, &card, &live, ReleaseSource::Store, &download_path, &stage, &target)?;
+        crate::log_line(&format!("АВТООБНОВЛЕНИЕ: EXE ПОДТВЕРЖДЁН — {staged_ver}, сайт Sia Store, VERSIONINFO и SHA-256 совпали"));
+        let staged_exe = stage.join(&staged_exe_name);
+        let replaced = install_self_binary(&staged_exe, &target, &live)?;
+        let _ = fs::remove_dir_all(&stage);
+        if !replaced { return Err("SiaSetup скачан и проверен, но целью был не запущенный exe — автообновление не выполнено".to_string()); }
+        let after = live.version.clone();
+        if !version_eq(&after, &live.version) { return Err(format!("после автообновления версия '{after}', ожидалась '{}'", live.version)); }
+        lock().self_in_place_updated = true;
+        crate::log_line(&format!("АВТООБНОВЛЕНИЕ: SiaSetup обновлён {current_version} -> {after}; цель \"{}\"", target.display()));
+        launch_after_auto_update(&target).map_err(|e| format!("новая версия {after} записана, но автоматически запустить её не удалось: {e}"))
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    match launched {
+        Ok(pid) => {
+            crate::log_line(&format!("АВТООБНОВЛЕНИЕ: новая версия {} запущена, PID {pid}; старый процесс PID {} завершает запуск без окна", live.version, std::process::id()));
+            Ok(true)
+        }
+        Err(e) => {
+            let mut s = lock();
+            s.self_in_place_updated = false;
+            s.progress = ProgressState::default();
+            Err(e)
+        }
+    }
+}
+
 fn checksum_for(sums: &str, file_name: &str) -> Option<String> {
     for raw in sums.lines() {
         let line = raw.trim();
@@ -932,6 +1033,23 @@ fn launch_resumed(plan: &RelaunchPlan, bundle: &str) -> Result<u32, String> {
     Ok(child.id())
 }
 
+/// После автоматического обновления новая версия запускается с теми же
+/// аргументами, что и старая (язык, явный комплект и т. п.), плюс служебный
+/// маркер для журнала. Это обычный запуск, без продолжения ручной установки.
+fn launch_after_auto_update(exe: &Path) -> Result<u32, String> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(exe);
+    if let Some(parent) = exe.parent() { command.current_dir(parent); }
+    command.args(std::env::args_os().skip(1).filter(|a| a.to_string_lossy() != "--after-auto-self-update")).arg("--after-auto-self-update");
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x00000008); // DETACHED_PROCESS
+    }
+    let child = command.spawn().map_err(|e| format!("не запустить {}: {e}", exe.display()))?;
+    Ok(child.id())
+}
+
 /// Скачать поставку из одного источника и проверить размер, SHA-256 и VERSIONINFO.
 /// Для обычных программ ZIP распаковывается в отдельную папку; SiaSetup.exe
 /// принимается напрямую и сразу переносится в stage как готовый exe.
@@ -1479,6 +1597,32 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_site_catalog_uses_canonical_self_file_and_strict_sha() {
+        let sha = "a".repeat(64);
+        let value = serde_json::json!({
+            "schema_version": 1,
+            "programs": [{
+                "id": "SiaSetup", "channel": "release", "downloadable": true,
+                "version": "9.9.9", "url": "https://siaplc.ru/programs/SiaSetup/SiaSetup.exe",
+                "sha256": sha, "size": 1069568,
+                "files": [{
+                    "name": "SiaSetup.exe", "url": "https://siaplc.ru/programs/SiaSetup/SiaSetup.exe",
+                    "sha256": sha, "size": 1069568
+                }]
+            }]
+        });
+        let live = self_release_from_site_catalog(&value, 1, "SiaSetup.exe").expect("карточка сайта");
+        assert_eq!(live.version, "9.9.9");
+        assert_eq!(live.size, 1069568);
+        assert_eq!(live.sha256, sha);
+        assert!(live.url.starts_with("https://siaplc.ru/"));
+        assert!(self_release_from_site_catalog(&value, 2, "SiaSetup.exe").is_err(), "чужая схема каталога отклоняется");
+        let mut broken = value.clone();
+        broken["programs"][0]["files"][0]["sha256"] = serde_json::json!("не-hex");
+        assert!(self_release_from_site_catalog(&broken, 1, "SiaSetup.exe").is_err(), "некорректный SHA отклоняется");
+    }
 
     #[test]
     fn elevated_progress_roundtrip_keeps_download_fields() {

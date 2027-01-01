@@ -242,10 +242,10 @@ impl Manifest {
     /// Оставить в универсальном манифесте только программы выбранного комплекса.
     pub fn select_bundle(&mut self, profile: &str) {
         let ids: &[&str] = match profile {
-            "plc" => &["SiaSetup", "SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio", "SiaPLC-Map"],
-            "sys" => &["SiaSetup", "SiaAI-Status", "SiaBlank", "SiaMirror"],
-            "user" => &["SiaSetup", "SiaEdit", "SiaTaskRun", "SiaMotion", "SiaMaxStart", "SiaNumLockOn", "SiaZapretYoutube", "SiaScreens", "SiaPogoda", "SiaVolumeControl", "SiaRadioPlayer", "SiaBarClock", "SiaActivityWidget", "SiaTaskClock"],
-            "siadesk" => &["SiaSetup", "SiaDeskClient", "SiaDeskServer", "SiaDeskService", "SiaDeskAndroid"],
+            "plc" => &["SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio", "SiaPLC-Map"],
+            "sys" => &["SiaAI-Status", "SiaBlank", "SiaMirror"],
+            "user" => &["SiaEdit", "SiaTaskRun", "SiaMotion", "SiaMaxStart", "SiaNumLockOn", "SiaZapretYoutube", "SiaScreens", "SiaPogoda", "SiaVolumeControl", "SiaRadioPlayer", "SiaBarClock", "SiaActivityWidget", "SiaTaskClock"],
+            "siadesk" => &["SiaDeskClient", "SiaDeskServer", "SiaDeskService", "SiaDeskAndroid"],
             _ => &[],
         };
         self.programs.retain(|p| ids.contains(&p.id.as_str()));
