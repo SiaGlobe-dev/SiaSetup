@@ -10,6 +10,7 @@ pub struct T {
     pub col_stack: &'static str,
     pub col_version: &'static str,
     pub col_github: &'static str,
+    pub col_check: &'static str,
     pub col_installed: &'static str,
     pub col_maturity: &'static str,
     pub folder: &'static str,
@@ -86,7 +87,7 @@ pub fn window_title(l: Lang, profile: &str) -> String {
 static RU: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · Сайт: https://siaplc.ru · Разработчик: Elena Me · https://vk.ru/siaplc · Лицензия: MIT",
     subtitle: "Автономный установщик · загрузка с GitHub, резерв — Sia Store",
-    col_program: "Программа", col_purpose: "Для чего", col_stack: "Стек", col_version: "Store", col_github: "Версия GitHub", col_installed: "Установлена", col_maturity: "Готовность",
+    col_program: "Программа", col_purpose: "Для чего", col_stack: "Стек", col_version: "Store", col_github: "Версия GitHub", col_check: "Сверка", col_installed: "Установлена", col_maturity: "Готовность",
     folder: "Папка установки:", change: "Изменить...", retry: "Повторить", install: "Установить выбранные ({})", installing: "Установка...",
     stop: "Стоп", stopping: "Останавливаю установку…", cancelled: "Установка остановлена пользователем. Временные загрузки удалены; можно изменить выбор и запустить снова.",
     checking: "Проверяю актуальные версии на GitHub и в Sia Store…",
@@ -109,7 +110,7 @@ static RU: T = T {
 static EN: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · Website: https://siaplc.ru · Developer: Elena Me · https://vk.ru/siaplc · License: MIT",
     subtitle: "Standalone installer · downloads from GitHub, Sia Store fallback",
-    col_program: "Program", col_purpose: "Purpose", col_stack: "Stack", col_version: "Store", col_github: "GitHub version", col_installed: "Installed", col_maturity: "Maturity",
+    col_program: "Program", col_purpose: "Purpose", col_stack: "Stack", col_version: "Store", col_github: "GitHub version", col_check: "Check", col_installed: "Installed", col_maturity: "Maturity",
     folder: "Install folder:", change: "Browse...", retry: "Retry", install: "Install selected ({})", installing: "Installing...",
     stop: "Stop", stopping: "Stopping installation…", cancelled: "Installation stopped by the user. Temporary downloads were removed; you can change the selection and start again.",
     checking: "Checking current versions on GitHub and in Sia Store…",
@@ -132,7 +133,7 @@ static EN: T = T {
 static ZH: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · 网站：https://siaplc.ru · 开发者：Elena Me · https://vk.ru/siaplc · 许可证：MIT",
     subtitle: "独立安装器 · 优先从 GitHub 下载，Sia Store 备用",
-    col_program: "程序", col_purpose: "用途", col_stack: "技术栈", col_version: "Store", col_github: "GitHub 版本", col_installed: "已安装", col_maturity: "成熟度",
+    col_program: "程序", col_purpose: "用途", col_stack: "技术栈", col_version: "Store", col_github: "GitHub 版本", col_check: "核对", col_installed: "已安装", col_maturity: "成熟度",
     folder: "安装文件夹：", change: "更改...", retry: "重试", install: "安装所选 ({})", installing: "正在安装...",
     stop: "停止", stopping: "正在停止安装…", cancelled: "用户已停止安装。临时下载已删除；可以更改选择后重新开始。",
     checking: "正在检查 GitHub 和 Sia Store 中的最新版本…",

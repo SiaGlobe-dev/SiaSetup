@@ -313,7 +313,7 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         let row_metrics = ImageList_Create(1, px(58), ILC_COLOR32, 1, 1);
         SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, row_metrics as LPARAM);
     }
-    let cols = [(tr.col_program, px(352)), (tr.col_purpose, px(488)), (tr.col_stack, px(165)), (tr.col_version, px(104)), (tr.col_github, px(140)), (tr.col_installed, px(110)), (tr.col_maturity, px(85))];
+    let cols = [(tr.col_program, px(340)), (tr.col_purpose, px(470)), (tr.col_stack, px(150)), (tr.col_version, px(100)), (tr.col_github, px(140)), (tr.col_check, px(58)), (tr.col_installed, px(101)), (tr.col_maturity, px(85))];
     for (i, (name, cx)) in cols.iter().enumerate() {
         let mut wtx = wide(name);
         let mut col = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT, fmt: LVCFMT_LEFT, cx: *cx, pszText: wtx.as_mut_ptr(), cchTextMax: 0, iSubItem: i as i32, ..Default::default() };
@@ -331,9 +331,10 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
         set_subitem(list, row as i32, 2, &p.stack);
         set_subitem(list, row as i32, 3, &p.snapshot.version);
         set_subitem(list, row as i32, 4, "…");
+        set_subitem(list, row as i32, 5, "");
         let installed_text = installed_versions.get(row).cloned().flatten().map(|v| worker::short_version(&v)).unwrap_or_else(|| "—".to_string());
-        set_subitem(list, row as i32, 5, &installed_text);
-        set_subitem(list, row as i32, 6, &lang::maturity(lang_now, &p.maturity));
+        set_subitem(list, row as i32, 6, &installed_text);
+        set_subitem(list, row as i32, 7, &lang::maturity(lang_now, &p.maturity));
         let _ = p.recommended;
     }
     // Системные runtime-компоненты — часть таблицы, но без отдельной галочки:
@@ -452,7 +453,7 @@ fn apply_smart_defaults(hwnd: HWND) {
     for line in logs { crate::log_line(&line); }
     for (i, text) in installed_texts.iter().enumerate() {
         set_subitem(list, i as i32, 1, &summaries[i]);
-        set_subitem(list, i as i32, 5, text);
+        set_subitem(list, i as i32, 6, text);
     }
     unsafe { InvalidateRect(list, std::ptr::null(), 0); }
 }
@@ -495,7 +496,7 @@ fn refresh_installed_after_install(hwnd: HWND) {
     for line in logs { crate::log_line(&line); }
     for (i, text) in installed_texts.iter().enumerate() {
         set_subitem(list, i as i32, 1, &summaries[i]);
-        set_subitem(list, i as i32, 5, text);
+        set_subitem(list, i as i32, 6, text);
     }
     unsafe { InvalidateRect(list, std::ptr::null(), 0); }
 }
@@ -511,7 +512,7 @@ fn layout(hwnd: HWND) -> Result<(), String> {
     // На развёрнутом окне (и на широком мониторе) таблица занимает всю ширину:
     // дополнительное место отдаём колонке «Для чего», где переносятся описания.
     let extra = (w - px(1502)).max(0);
-    let widths = [px(352), px(488) + extra, px(165), px(104), px(140), px(110), px(85)];
+    let widths = [px(340), px(470) + extra, px(150), px(100), px(140), px(58), px(101), px(85)];
     for (i, width) in widths.iter().enumerate() {
         unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, i, *width as LPARAM); }
     }
@@ -702,7 +703,7 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
 
 fn refresh_column_headers(hwnd: HWND, lang_now: Lang) {
     let tr = lang::t(lang_now);
-    let names = [tr.col_program, tr.col_purpose, tr.col_stack, tr.col_version, tr.col_github, tr.col_installed, tr.col_maturity];
+    let names = [tr.col_program, tr.col_purpose, tr.col_stack, tr.col_version, tr.col_github, tr.col_check, tr.col_installed, tr.col_maturity];
     let list = ctrl(hwnd, ID_LIST);
     for (i, name) in names.iter().enumerate() {
         let mut w = wide(name);
@@ -728,13 +729,14 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
     set_text(ctrl(hwnd, ID_BTN_SELECT_ALL), tr.select_all);
     set_text(ctrl(hwnd, ID_BTN_CHECK), tr.check_updates);
     set_text(ctrl(hwnd, ID_BTN_LOG), tr.log_button);
-    let (programs, summaries, versions, github_versions, installed_versions) = {
+    let (programs, summaries, versions, github_versions, check_marks, installed_versions) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         let catalog = s.manifest.programs.iter().map(|p| catalog_row_versions(&s, p)).collect::<Vec<_>>();
         (s.manifest.programs.clone(),
          s.manifest.programs.iter().map(|p| display_summary(&s, p)).collect::<Vec<_>>(),
          catalog.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
-         catalog.iter().map(|v| if v.2 { "?".to_string() } else { v.1.clone() }).collect::<Vec<_>>(),
+         catalog.iter().map(|v| v.1.clone()).collect::<Vec<_>>(),
+         catalog.iter().map(|v| if v.2 { "?".to_string() } else { String::new() }).collect::<Vec<_>>(),
          s.installed.iter().map(|v| v.as_deref().map(worker::short_version).unwrap_or_else(|| "—".to_string())).collect::<Vec<_>>())
     };
     let list = ctrl(hwnd, ID_LIST);
@@ -742,26 +744,29 @@ fn refresh_language_texts(hwnd: HWND, lang_now: Lang) {
         set_subitem(list, i as i32, 1, &summaries[i]);
         set_subitem(list, i as i32, 3, &versions[i]);
         set_subitem(list, i as i32, 4, &github_versions[i]);
-        set_subitem(list, i as i32, 5, &installed_versions[i]);
-        set_subitem(list, i as i32, 6, &lang::maturity(lang_now, &p.maturity));
+        set_subitem(list, i as i32, 5, &check_marks[i]);
+        set_subitem(list, i as i32, 6, &installed_versions[i]);
+        set_subitem(list, i as i32, 7, &lang::maturity(lang_now, &p.maturity));
     }
     update_maturity_tooltips(hwnd, lang_now);
     refresh_ui(hwnd, true);
 }
 
 fn apply_live_catalog(hwnd: HWND) {
-    let (programs, versions, github_versions) = {
+    let (programs, versions, github_versions, check_marks) = {
         let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
         let catalog = s.manifest.programs.iter().map(|p| catalog_row_versions(&s, p)).collect::<Vec<_>>();
         (s.manifest.programs.clone(),
          catalog.iter().map(|v| v.0.clone()).collect::<Vec<_>>(),
-         catalog.iter().map(|v| if v.2 { "?".to_string() } else { v.1.clone() }).collect::<Vec<_>>())
+         catalog.iter().map(|v| v.1.clone()).collect::<Vec<_>>(),
+         catalog.iter().map(|v| if v.2 { "?".to_string() } else { String::new() }).collect::<Vec<_>>())
     };
     let list = ctrl(hwnd, ID_LIST);
     for (i, p) in programs.iter().enumerate() {
         let _ = p;
         set_subitem(list, i as i32, 3, &versions[i]);
         set_subitem(list, i as i32, 4, &github_versions[i]);
+        set_subitem(list, i as i32, 5, &check_marks[i]);
     }
     apply_smart_defaults(hwnd);
     refresh_ui(hwnd, false);
@@ -791,9 +796,9 @@ fn update_maturity_tooltips(hwnd: HWND, lang_now: Lang) {
         SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, 0, 420);
         SendMessageW(tooltip, TTM_SETDELAYTIME, TTDT_INITIAL as usize, 400);
     }
-    let mut widths: [i32; 7] = [0; 7];
-    for i in 0..7 { widths[i] = unsafe { SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) } as i32; }
-    let maturity_x: i32 = widths[..6].iter().sum();
+    let mut widths: [i32; 8] = [0; 8];
+    for i in 0..8 { widths[i] = unsafe { SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) } as i32; }
+    let maturity_x: i32 = widths[..7].iter().sum();
     let texts_lock = TOOLTIP_TEXTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     let mut texts = texts_lock.lock().unwrap_or_else(|e| e.into_inner());
     for row in 0..(programs.len() + deps_count) {
@@ -1070,8 +1075,8 @@ fn draw_dependencies_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW, rr: RECT) -> LRE
             }).collect::<Vec<_>>();
             (s.lang, rows)
         };
-        let mut widths: [i32; 7] = [0; 7];
-        for i in 0..7 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
+        let mut widths: [i32; 8] = [0; 8];
+        for i in 0..8 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
         let old_font = SelectObject(hdc, g.small as HGDIOBJ);
         SetBkMode(hdc, 1);
         SetTextColor(hdc, text_dark());
@@ -1091,19 +1096,19 @@ fn draw_dependencies_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW, rr: RECT) -> LRE
                     1 => name.as_str(),
                     2 => stack,
                     3 => version.as_str(),
-                    4 | 5 => "—",
+                    4 | 5 | 6 => "—",
                     _ => lang::dependency_status(lang_now, *installed),
                 };
-                let (left_pad, right_pad) = if col == 6 { (px(4), px(2)) } else { (px(8), px(6)) };
+                let (left_pad, right_pad) = if col == 7 { (px(4), px(2)) } else { (px(8), px(6)) };
                 let mut rc = RECT { left: x + left_pad, top: y, right: x + *width - right_pad, bottom: rr.bottom - px(2) };
                 if rc.right > rc.left {
                     let mut wt = wide(text);
-                    let old = if col == 6 {
+                    let old = if col == 7 {
                         SetTextColor(hdc, if *installed { rgb(30, 142, 62) } else { rgb(190, 54, 43) });
                         SelectObject(hdc, g.tiny as HGDIOBJ)
                     } else { old_font };
                     DrawTextW(hdc, wt.as_mut_ptr(), -1, &mut rc, 0x20 | 0x800);
-                    if col == 6 { SelectObject(hdc, old); SetTextColor(hdc, text_dark()); }
+                    if col == 7 { SelectObject(hdc, old); SetTextColor(hdc, text_dark()); }
                 }
             }
             x += *width;
@@ -1143,8 +1148,8 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
         let hdc = (*cd).nmcd.hdc;
         let g = gdi();
         FillRect(hdc, &rr, g.white as HBRUSH);
-        let mut widths: [i32; 7] = [0; 7];
-        for i in 0..7 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
+        let mut widths: [i32; 8] = [0; 8];
+        for i in 0..8 { widths[i] = SendMessageW(list, LVM_GETCOLUMNWIDTH, i, 0) as i32; }
         let top = rr.top + px(5);
         let old_font = SelectObject(hdc, g.body as HGDIOBJ);
         SetBkMode(hdc, 1);
@@ -1152,15 +1157,18 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
         let mut x = rr.left;
         for (col, width) in widths.iter().enumerate() {
             if *width <= 0 { x += *width; continue; }
-            if col == 6 {
+            if col == 7 {
                 // Компактная цветная мини-шкала готовности вместо текста.
                 draw_maturity_bar(hdc, x + px(8), top + px(7), &p_maturity);
                 x += *width;
                 continue;
             }
-            if col == 4 && p_github_mismatch {
-                // Store и GitHub разошлись: вся ячейка GitHub — красная плашка с крупным жёлтым вопросом.
-                let badge = RECT { left: x + px(1), top: rr.top + px(1), right: x + *width - px(1), bottom: rr.bottom - px(1) };
+            if col == 5 && p_github_mismatch {
+                // Store и GitHub разошлись: в отдельной колонке «Сверка» — красный квадрат с жёлтым вопросом.
+                let side = px(32).min(*width - px(8)).min(rr.bottom - rr.top - px(8)).max(0);
+                let cx = x + *width / 2;
+                let cy = (rr.top + rr.bottom) / 2;
+                let badge = RECT { left: cx - side / 2, top: cy - side / 2, right: cx - side / 2 + side, bottom: cy - side / 2 + side };
                 if badge.right > badge.left && badge.bottom > badge.top {
                     let warn = CreateSolidBrush(rgb(190, 54, 43));
                     FillRect(hdc, &badge, warn);
@@ -1168,7 +1176,7 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
                     let old_badge_font = SelectObject(hdc, g.title as HGDIOBJ);
                     SetTextColor(hdc, rgb(255, 230, 96));
                     let mut question = wide("?");
-                    let mut rc = RECT { left: x, top: rr.top + px(2), right: x + *width, bottom: rr.bottom - px(2) };
+                    let mut rc = RECT { left: badge.left, top: badge.top, right: badge.right, bottom: badge.bottom };
                     DrawTextW(hdc, question.as_mut_ptr(), -1, &mut rc, 0x1 | 0x4 | 0x20 | 0x800);
                     SetTextColor(hdc, text_dark());
                     SelectObject(hdc, old_badge_font);
@@ -1182,7 +1190,8 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
                 2 => (p_stack.as_str(), x + px(8), true),
                 3 => (p_version.as_str(), x + px(8), false),
                 4 => (p_github.as_str(), x + px(8), false),
-                5 => (p_installed.as_str(), x + px(8), false),
+                5 => ("", x + px(8), false),
+                6 => (p_installed.as_str(), x + px(8), false),
                 _ => (p_installed.as_str(), x + px(8), false),
             };
             let mut rc = RECT { left, top, right: x + *width - px(6), bottom: rr.bottom - px(4) };
