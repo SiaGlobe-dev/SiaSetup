@@ -47,6 +47,7 @@ const ID_BTN_CHECK: i32 = 120;
 const ID_BUNDLE_LABEL: i32 = 121;
 const ID_BUNDLE: i32 = 122;
 const ID_SELF_VERSION: i32 = 123;
+const ID_PRIORITY: i32 = 124;
 const ID_LOG_TITLE: i32 = 201;
 const ID_LOG_HINT: i32 = 202;
 const ID_LOG_TEXT: i32 = 203;
@@ -129,6 +130,7 @@ fn text_dark() -> COLORREF { rgb(36, 27, 20) }
 fn page_bg() -> COLORREF { rgb(255, 255, 255) }
 fn self_version_text() -> COLORREF { rgb(19, 107, 58) }
 fn self_version_bg() -> COLORREF { rgb(228, 245, 233) }
+fn priority_text_color() -> COLORREF { rgb(104, 96, 88) }
 
 fn set_text(hwnd: HWND, s: &str) {
     let w = wide(s);
@@ -345,7 +347,11 @@ fn fill_program_rows(hwnd: HWND, lang_now: Lang) {
 }
 
 fn build_controls(hwnd: HWND) -> Result<(), String> {
-    let (lang_now, bundle_dir, bundle_profile) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.lang, s.install_dir.clone(), s.bundle_profile.clone()) };
+    let (lang_now, bundle_dir, bundle_profile, priority_now) = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        (s.lang, s.install_dir.clone(), s.bundle_profile.clone(),
+         lang::priority_label(s.lang, s.priority_checked, matches!(s.source_priority, SourcePriority::SiteFirst)))
+    };
     let tr = lang::t(lang_now); let g = gdi();
     let w = px(1502);
     unsafe {
@@ -368,7 +374,9 @@ fn build_controls(hwnd: HWND) -> Result<(), String> {
     let _ = create_child(hwnd, "BUTTON", tr.check_updates, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_CHECK, g.body, px(368), px(92), px(368), px(32))?;
     // Рядом с кнопкой обновления всегда видна установленная версия SiaSetup.
     // Цветную плашку рисует сама форма в WM_CTLCOLORSTATIC.
-    let _ = create_child(hwnd, "STATIC", &lang::self_version_label(lang_now), WS_CHILD | WS_VISIBLE | 0x0000_0001 | 0x0000_0200 | SS_NOPREFIX_V as u32, 0, ID_SELF_VERSION, g.bold, px(752), px(92), px(440), px(32))?;
+    let _ = create_child(hwnd, "STATIC", &lang::self_version_label(lang_now), WS_CHILD | WS_VISIBLE | 0x0000_0001 | 0x0000_0200 | SS_NOPREFIX_V as u32, 0, ID_SELF_VERSION, g.bold, px(752), px(92), px(384), px(32))?;
+    // Тихий серый приоритет источника рядом с версией: фон не выделяем.
+    let _ = create_child(hwnd, "STATIC", priority_now, WS_CHILD | WS_VISIBLE | 0x0000_0200 | SS_NOPREFIX_V as u32, 0, ID_PRIORITY, g.small, px(1144), px(92), px(158), px(32))?;
     // Над списком программ — собственный список наборов одного SiaSetup.exe.
     let _ = create_child(hwnd, "STATIC", tr.bundle_label, WS_CHILD | WS_VISIBLE, 0, ID_BUNDLE_LABEL, g.body, px(24), px(133), px(158), px(28))?;
     let _ = create_child(hwnd, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32, 0, ID_BUNDLE, g.body, px(186), px(128), px(700), px(300))?;
@@ -571,7 +579,8 @@ fn layout(hwnd: HWND) -> Result<(), String> {
         MoveWindow(ctrl(hwnd, ID_BTN_CLEAR), m, px(92), px(184), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_SELECT_ALL), m + px(192), px(92), px(144), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BTN_CHECK), m + px(344), px(92), px(368), px(32), 1);
-        MoveWindow(ctrl(hwnd, ID_SELF_VERSION), m + px(344) + px(368) + px(16), px(92), px(440), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_SELF_VERSION), m + px(344) + px(368) + px(16), px(92), px(384), px(32), 1);
+        MoveWindow(ctrl(hwnd, ID_PRIORITY), m + px(344) + px(368) + px(16) + px(384) + px(8), px(92), px(158), px(32), 1);
         MoveWindow(ctrl(hwnd, ID_BUNDLE_LABEL), m, px(133), px(156), px(28), 1);
         MoveWindow(ctrl(hwnd, ID_BUNDLE), m + px(160), px(128), px(700).min(w - 2 * m - px(160)), px(300), 1);
         MoveWindow(ctrl(hwnd, ID_PATH_LABEL), m, folder_y + px(4), px(180), px(26), 1);
@@ -703,6 +712,11 @@ fn refresh_ui(hwnd: HWND, update_texts: bool) {
         (s.installing, s.catalog_error.is_none() && !s.catalog_loading, s.catalog_loading, s.lang, s.overall_percent(), s.manifest.programs.clone(), s.live.clone(), s.catalog_error.is_some() && !s.catalog_loading, s.cancel_requested, s.bundle_profile.clone())
     };
     let tr = lang::t(lang_now);
+    let priority_text = {
+        let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner());
+        lang::priority_label(s.lang, s.priority_checked, matches!(s.source_priority, SourcePriority::SiteFirst))
+    };
+    set_text(ctrl(hwnd, ID_PRIORITY), priority_text);
     let has_bundle = bundle_profile != crate::model::BUNDLE_NONE;
     let selected = checked_rows(hwnd).len();
     let btn = ctrl(hwnd, ID_BTN_INSTALL);
@@ -1001,6 +1015,7 @@ fn reload_catalog(hwnd: HWND, action: &str) {
         s.outcome = Outcome::None;
     }
     refresh_ui(hwnd, false);
+    worker::start_priority_probe(hwnd as isize);
     worker::start_catalog(hwnd as isize);
 }
 
@@ -1675,6 +1690,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Ok(()) => {
                     crate::log_line("WM_CREATE: controls");
                     let _ = layout(hwnd);
+                    worker::start_priority_probe(hwnd as isize);
+                    crate::log_line("WM_CREATE: авто-приоритет запущен");
                     let pending = { crate::shared().lock().unwrap_or_else(|e| e.into_inner()).bundle_profile == crate::model::BUNDLE_NONE };
                     if pending {
                         crate::log_line("WM_CREATE: комплект не выбран — ожидание выбора пользователя, каталог не запрашивается");
@@ -1767,7 +1784,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 unsafe { SetBkMode(hdc, 2); SetBkColor(hdc, self_version_bg()); SetTextColor(hdc, self_version_text()); }
                 return brush as LRESULT;
             }
-            unsafe { SetBkMode(hdc, 1); SetTextColor(hdc, if id == ID_TITLE { accent() } else { text_dark() }); }
+            unsafe {
+                SetBkMode(hdc, 1);
+                let color = if id == ID_TITLE { accent() } else if id == ID_PRIORITY { priority_text_color() } else { text_dark() };
+                SetTextColor(hdc, color);
+            }
             gdi().bg as LRESULT
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {

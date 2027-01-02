@@ -3,7 +3,7 @@
   "id": "SiaSetup",
   "lang": "zh",
   "title": "SiaSetup — SiaGlobe 程序独立迷你安装器",
-  "summary": "使用 Rust/Win32 编写的轻量原生 SiaGlobe 安装器。启动即最大化显示：纯净白色画布，页眉有 SiaGlobe 品牌徽标，暖色分隔线与橙色点缀呈现 LUMA-1 风格。核对 GitHub 与 Sia Store 版本，优先从 GitHub 下载，Sia Store 作为备用来源——即使干净的 Windows 尚未安装 .NET。",
+  "summary": "使用 Rust/Win32 编写的轻量原生 SiaGlobe 安装器。启动即最大化显示：纯净白色画布，页眉有 SiaGlobe 品牌徽标，暖色分隔线与橙色点缀呈现 LUMA-1 风格。核对 GitHub 与 Sia Store 版本，并根据到网站的 ping 自动选择优先源：网站延迟低时优先 Sia Store，否则优先 GitHub——即使干净的 Windows 尚未安装 .NET。",
   "description": [
     {
       "title": "这是什么",
@@ -11,7 +11,7 @@
     },
     {
       "title": "点击安装后",
-      "text": "安装器只检查和安装所选程序需要的缺失依赖：.NET Desktop Runtime 8 或 10 与 WebView2 Runtime。每个所选产品从 GitHub 下载，并按其发布的可信 SHA-256 校验。如果 GitHub 不可用、版本落后于 Store 或归档未通过校验，SiaSetup 会自动从备用 Sia Store 下载同一当前版本。当 SiaSetup.exe 位于任意文件夹时，每个套件安装到各自的 SiaSetup-… 子文件夹，而被启动的 SiaSetup.exe 仍是原位置的唯一实例。它不会把自身复制到已安装程序的文件夹；程序会向上级文件夹查找它。正在运行的 SiaSetup.exe 会安全重命名为 .old，经过校验的新版本写到原位置，失败则回滚。"
+      "text": "安装器只检查和安装所选程序需要的缺失依赖：.NET Desktop Runtime 8 或 10 与 WebView2 Runtime。每个所选产品从自动确定的优先来源下载，并按其发布的可信 SHA-256 校验。版本相同时，如果网站通过 ICMP 响应迅速，SiaSetup 会优先尝试 Sia Store，否则优先 GitHub。如果优先来源不可用或归档未通过校验，会自动尝试另一个来源。当 SiaSetup.exe 位于任意文件夹时，每个套件安装到各自的 SiaSetup-… 子文件夹，而被启动的 SiaSetup.exe 仍是原位置的唯一实例。它不会把自身复制到已安装程序的文件夹；程序会向上级文件夹查找它。正在运行的 SiaSetup.exe 会安全重命名为 .old，经过校验的新版本写到原位置，失败则回滚。"
     },
     {
       "title": "诚实的进度",
@@ -20,8 +20,8 @@
   ],
   "features": [
     {
-      "title": "GitHub 为主来源，Sia Store 为备用",
-      "text": "同时检查 GitHub Releases 与实时 Store；GitHub API 限额时通过 releases/latest/download/SHA256SUMS.txt 无 API 读取版本和 SHA-256。表格分别显示 Store、GitHub 和“已安装”，当前版本取两者较高者。只要 GitHub 版本不旧于 Store（包括两者相等），就从 GitHub 下载，避免增加本站负载。若 GitHub 严格落后、不可用，或其归档未通过 SHA-256、解压和版本校验，则自动改用 Sia Store。Store TLS 失败时仅使用官方 HTTP/IPv4 备用路径并强制校验 SHA-256。"
+      "title": "按网站 ping 自动确定优先源：Sia Store 或 GitHub",
+      "text": "同时检查 GitHub Releases 与实时 Store；GitHub API 限额时通过 releases/latest/download/SHA256SUMS.txt 无 API 读取版本和 SHA-256。表格分别显示 Store、GitHub 和“已安装”，当前版本取两者较高者。SiaSetup 对 siaplc.ru 做三次 ICMP 探测：至少收到两次回复且 RTT 中位数不超过 30 毫秒时，版本相同时优先选择 Sia Store，否则优先 GitHub。版本旁以低调文字显示“优先级：站点”或“优先级：GitHub”。更新的版本始终优先于来源优先级。首选来源失败时自动尝试另一个来源；SHA-256、大小、ZIP 与 VERSIONINFO 校验始终执行。Store TLS 失败时仅使用官方 HTTP/IPv4 备用路径并强制校验 SHA-256。"
     },
     {
       "title": "六个程序统一智能复选框",

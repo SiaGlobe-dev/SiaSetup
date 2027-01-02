@@ -93,9 +93,24 @@ pub fn self_version_label(l: Lang) -> String {
     t(l).self_version.replacen("{}", env!("CARGO_PKG_VERSION"), 1)
 }
 
+/// Короткая серая строка рядом с версией: какой источник сейчас приоритетен.
+pub fn priority_label(l: Lang, checked: bool, site_first: bool) -> &'static str {
+    match (l, checked, site_first) {
+        (Lang::Ru, true, true) => "Приоритет: сайт",
+        (Lang::Ru, true, false) => "Приоритет: GitHub",
+        (Lang::Ru, false, _) => "Приоритет: …",
+        (Lang::En, true, true) => "Priority: site",
+        (Lang::En, true, false) => "Priority: GitHub",
+        (Lang::En, false, _) => "Priority: …",
+        (Lang::Zh, true, true) => "优先级：站点",
+        (Lang::Zh, true, false) => "优先级：GitHub",
+        (Lang::Zh, false, _) => "优先级：…",
+    }
+}
+
 static RU: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · Сайт: https://siaplc.ru · Разработчик: Elena Me · https://vk.ru/siaplc · Лицензия: MIT",
-    subtitle: "Автономный установщик · загрузка с GitHub, резерв — Sia Store",
+    subtitle: "Автономный установщик · приоритет источника выбирается автоматически",
     col_program: "Программа", col_purpose: "Для чего", col_stack: "Стек", col_version: "Store", col_github: "Версия GitHub", col_check: "Сверка", col_installed: "Установлена", col_maturity: "Готовность",
     bundle_label: "Комплект:", folder: "Папка установки:", change: "Изменить...", retry: "Повторить", install: "Установить выбранные ({})", installing: "Установка...",
     bundle_placeholder: "Укажите комплект программ",
@@ -122,7 +137,7 @@ static RU: T = T {
 };
 static EN: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · Website: https://siaplc.ru · Developer: Elena Me · https://vk.ru/siaplc · License: MIT",
-    subtitle: "Standalone installer · downloads from GitHub, Sia Store fallback",
+    subtitle: "Standalone installer · download source priority selected automatically",
     col_program: "Program", col_purpose: "Purpose", col_stack: "Stack", col_version: "Store", col_github: "GitHub version", col_check: "Check", col_installed: "Installed", col_maturity: "Maturity",
     bundle_label: "Bundle:", folder: "Install folder:", change: "Browse...", retry: "Retry", install: "Install selected ({})", installing: "Installing...",
     bundle_placeholder: "Select a program bundle",
@@ -149,7 +164,7 @@ static EN: T = T {
 };
 static ZH: T = T {
     window_title: "SiaSetup {} — SiaGlobe © 2026 · 网站：https://siaplc.ru · 开发者：Elena Me · https://vk.ru/siaplc · 许可证：MIT",
-    subtitle: "独立安装器 · 优先从 GitHub 下载，Sia Store 备用",
+    subtitle: "独立安装器 · 自动选择下载源优先级",
     col_program: "程序", col_purpose: "用途", col_stack: "技术栈", col_version: "Store", col_github: "GitHub 版本", col_check: "核对", col_installed: "已安装", col_maturity: "成熟度",
     bundle_label: "套件：", folder: "安装文件夹：", change: "更改...", retry: "重试", install: "安装所选 ({})", installing: "正在安装...",
     bundle_placeholder: "请选择程序套件",

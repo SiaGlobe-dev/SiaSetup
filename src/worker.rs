@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -142,6 +143,31 @@ fn apply_relay_progress(hwnd: isize, path: &Path) {
 pub struct LiveCatalog {
     pub store: BTreeMap<String, LiveRelease>,
     pub github: BTreeMap<String, GitHubLookup>,
+}
+
+static PRIORITY_PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Применить результат ICMP-замера к состоянию и обновить тихую подпись в окне.
+fn apply_priority_probe(probe: &crate::priority::PriorityProbe, hwnd: isize) {
+    {
+        let mut s = lock();
+        s.source_priority = probe.priority;
+        s.priority_checked = true;
+        s.site_ping_ms = probe.median_rtt_ms;
+    }
+    crate::log_line(&crate::priority::summary(probe));
+    if hwnd != 0 { post(hwnd, WM_APP_PROGRESS); }
+}
+
+/// Фоновая автопроверка близости сайта. Не блокирует окно и повторный запуск,
+/// пока предыдущий замер ещё идёт, не плодит лишние нити.
+pub fn start_priority_probe(hwnd: isize) {
+    if PRIORITY_PROBE_RUNNING.swap(true, Ordering::SeqCst) { return; }
+    std::thread::spawn(move || {
+        let probe = crate::priority::probe_site();
+        apply_priority_probe(&probe, hwnd);
+        PRIORITY_PROBE_RUNNING.store(false, Ordering::SeqCst);
+    });
 }
 
 pub fn start_catalog(hwnd: isize) {
@@ -1037,11 +1063,55 @@ impl ReleaseSource {
     fn label(self) -> &'static str { match self { Self::GitHub => "GitHub", Self::Store => "Sia Store" } }
 }
 
-/// Резервный релиз Sia Store для выбранной программы. Используется только
-/// после выбора GitHub: сайт — запасной источник, а не основной канал загрузки.
+/// Второй источник для повтора после фактического сбоя выбранного.
+type ReleaseBackup = (ReleaseSource, LiveRelease);
+
+fn preferred_source(priority: SourcePriority) -> ReleaseSource {
+    match priority { SourcePriority::GitHubFirst => ReleaseSource::GitHub, SourcePriority::SiteFirst => ReleaseSource::Store }
+}
+
+/// Выбрать релиз и источник. Приоритет решает только ничью равных версий:
+/// более новая версия всегда важнее. Если выбран приоритетный источник,
+/// второй сохраняется как резерв (как Store после GitHub в прежнем правиле).
+fn choose_release(store: &LiveRelease, github: Option<&GitHubOffer>, priority: SourcePriority)
+    -> (LiveRelease, ReleaseSource, Option<ReleaseBackup>, String)
+{
+    let Some(o) = github else {
+        return (store.clone(), ReleaseSource::Store, None,
+            format!("GitHub недоступен или не предложил релиз; беру доступный Sia Store: версия {}, SHA-256 {}", store.version, store.sha256));
+    };
+    let gh = o.as_release();
+    let cmp = version_cmp(&o.version, &store.version);
+    let preferred = preferred_source(priority);
+    let (release, source, why) = if cmp > 0 {
+        (gh.clone(), ReleaseSource::GitHub,
+         format!("эталон max(Store, GitHub) = GitHub {} (новее Sia Store {}); тег {}, файл \"{}\", SHA-256 {} — ВЫБРАН GitHub", o.version, store.version, o.tag, o.file_name, o.sha256))
+    } else if cmp < 0 {
+        (store.clone(), ReleaseSource::Store,
+         format!("эталон max(Store, GitHub) = Sia Store {} (новее GitHub {}); выбран Sia Store, SHA-256 {}", store.version, o.version, store.sha256))
+    } else {
+        let chosen = preferred_source(priority);
+        let label = match chosen { ReleaseSource::GitHub => "GitHub", ReleaseSource::Store => "сайт Sia Store" };
+        let release = match chosen { ReleaseSource::GitHub => gh.clone(), ReleaseSource::Store => store.clone() };
+        let tag = if chosen == ReleaseSource::GitHub { format!("; тег {}, файл \"{}\"", o.tag, o.file_name) } else { String::new() };
+        let sha = release.sha256.clone();
+        (release, chosen,
+         format!("эталон max(Store, GitHub) = {}; версии равны, автоприоритет — {label} (ICMP-замер сайта); выбран {label}{tag}; SHA-256 {}", store.version, sha))
+    };
+    let backup = if source == preferred {
+        Some(if source == ReleaseSource::GitHub {
+            (ReleaseSource::Store, store.clone())
+        } else {
+            (ReleaseSource::GitHub, gh.clone())
+        })
+    } else { None };
+    (release, source, backup, why)
+}
+
+/// Выбранная программа и её возможный резервный релиз другого источника.
 enum Work {
     Dep(Dependency),
-    Program(ProgramCard, LiveRelease, ReleaseSource, Option<LiveRelease>),
+    Program(ProgramCard, LiveRelease, ReleaseSource, Option<ReleaseBackup>),
 }
 
 struct RelaunchPlan {
@@ -1298,6 +1368,11 @@ pub fn controlled_headless_install(selected: Vec<ProgramCard>, base: &str) -> Re
 fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path, allow_restart: bool) -> Result<InstallReport, String> {
     let base = PathBuf::from(base.trim());
     if !base.is_absolute() { return Err("папка установки должна быть полным путём".to_string()); }
+    // Перепроверяем близость сайта прямо перед установкой: приоритет должен
+    // быть свежим и в обычном окне, и в повышенном дочернем процессе без окна.
+    let priority_probe = crate::priority::probe_site();
+    let priority = priority_probe.priority;
+    apply_priority_probe(&priority_probe, hwnd);
     let (manifest, live_map, github_map) = { let s = lock(); (s.manifest.clone(), s.live.clone(), s.github.clone()) };
     crate::log_line(&format!("УСТАНОВКА: база=\"{}\", temp=\"{}\"", base.display(), tmp.display()));
     if live_map.is_empty() { return Err("живой каталог Sia Store не загружен".to_string()); }
@@ -1352,31 +1427,18 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
         let installed = installed_version_for(&base, c);
         let gh_lookup = github_map.get(&c.id);
         let gh_offer = gh_lookup.and_then(|g| g.offer());
-        let (release, source, why) = match gh_offer {
-            Some(o) => {
-                let cmp = version_cmp(&o.version, &store.version);
-                if cmp > 0 {
-                    (o.as_release(), ReleaseSource::GitHub, format!("эталон max(Store, GitHub) = GitHub {} (новее Sia Store {}); тег {}, файл \"{}\", SHA-256 {} — ВЫБРАН GitHub", o.version, store.version, o.tag, o.file_name, o.sha256))
-                } else if cmp == 0 {
-                    let sha_note = if o.sha256.eq_ignore_ascii_case(&store.sha256) { "SHA-256 совпадает" } else { "SHA-256 отличается" };
-                    (o.as_release(), ReleaseSource::GitHub, format!("эталон max(Store, GitHub) = {}; GitHub и Sia Store равны, {sha_note} — при равенстве приоритет GitHub, чтобы не нагружать сайт; тег {}, файл \"{}\", SHA-256 {} — ВЫБРАН GitHub", o.version, o.tag, o.file_name, o.sha256))
-                } else {
-                    (store.clone(), ReleaseSource::Store, format!("эталон max(Store, GitHub) = Sia Store {} (новее GitHub {}) — GitHub не предлагает актуальную версию; выбран резерв Sia Store, SHA-256 {}", store.version, o.version, store.sha256))
-                }
-            }
-            None => {
-                let why_gh = gh_lookup.and_then(|g| g.problem()).unwrap_or("проверка GitHub не дала релиза");
-                (store.clone(), ReleaseSource::Store, format!("GitHub недоступен или не предложил релиз ({why_gh}); беру доступный Sia Store: версия {}, SHA-256 {}", store.version, store.sha256))
-            }
-        };
+        let (release, source, backup, mut why) = choose_release(&store, gh_offer, priority);
+        if gh_offer.is_none() {
+            let why_gh = gh_lookup.and_then(|g| g.problem()).unwrap_or("проверка GitHub не дала релиза");
+            why = format!("GitHub недоступен или не предложил релиз ({why_gh}); беру доступный Sia Store: версия {}, SHA-256 {}", store.version, store.sha256);
+        }
         crate::log_line(&format!("ИСТОЧНИК: {} — {}", c.id, why));
-        let store_backup = if source == ReleaseSource::GitHub { Some(store) } else { None };
         if is_self {
             let target = base.join(c.target_rel());
             let target_ver = installed.as_deref().map(short_version).unwrap_or_else(|| "нет файла".to_string());
             crate::log_line(&format!("ПРОВЕРКА: SiaSetup — запущено \"{}\", эталон Store/GitHub \"{}\" из {}, целевая копия \"{}\" версии \"{target_ver}\"", env!("CARGO_PKG_VERSION"), release.version, source.label(), target.display()));
             crate::log_line("ВЫБОР: SiaSetup отмечен пользователем — скачать, проверить SHA-256 и установить в целевую папку; при равной версии выполняется ручная переустановка");
-            work.push(Work::Program(c.clone(), release, source, store_backup));
+            work.push(Work::Program(c.clone(), release, source, backup));
             continue;
         }
         if let Some(v) = &installed {
@@ -1389,7 +1451,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
         } else {
             crate::log_line(&format!("УСТАНОВКА: {} в целевой папке отсутствует — будет установлено {} из {}", c.id, release.version, source.label()));
         }
-        work.push(Work::Program(c.clone(), release, source, store_backup));
+        work.push(Work::Program(c.clone(), release, source, backup));
     }
     let total = work.len() as u32;
     let plan_text = work.iter().enumerate().map(|(i,w)| match w {
@@ -1467,18 +1529,21 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                 crate::log_line(&format!("ЗАВИСИМОСТЬ: {} подтверждена после установки", dep.id));
                 signal_progress(hwnd, |p| { p.fraction = 1.0; p.percent = Some(100); });
             }
-            Work::Program(card, live, source, store_backup) => {
+            Work::Program(card, live, source, backup) => {
                 let is_self = card.id == "SiaSetup";
                 let target = base.join(card.target_rel());
                 // SiaSetup скачивается сразу как exe: ни ZIP-файла, ни распаковки.
                 let zip_path = if is_self { tmp.join(card.target_rel()) } else { tmp.join(format!("{}.zip", card.id)) };
                 let stage = tmp.join(format!("stage-{}", card.id));
                 crate::log_line(&format!("ШАГ {step_no}/{total}: ПРОГРАММА {} {}", card.id, live.version));
-                // GitHub — основной канал. Sia Store пробуется только после его
-                // фактического сбоя (сеть, размер, SHA-256, ZIP, VERSIONINFO) и
-                // только до изменения целевой папки установки.
-                let mut attempts: Vec<(ReleaseSource, LiveRelease)> = vec![(*source, live.clone())];
-                if let Some(backup) = store_backup { attempts.push((ReleaseSource::Store, backup.clone())); }
+                // Приоритетный источник пробуется первым. Второй — только после
+                // его фактического сбоя (сеть, размер, SHA-256, ZIP, VERSIONINFO)
+                // и только до изменения целевой папки установки.
+                let primary_source = *source;
+                let mut attempts: Vec<(ReleaseSource, LiveRelease)> = vec![(primary_source, live.clone())];
+                if let Some((backup_source, backup_release)) = backup.as_ref() {
+                    attempts.push((*backup_source, backup_release.clone()));
+                }
                 let mut prepared = None;
                 let mut failures: Vec<String> = Vec::new();
                 for (idx, (candidate_source, candidate_release)) in attempts.iter().enumerate() {
@@ -1490,7 +1555,7 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                             crate::log_line(&format!("ИСТОЧНИК НЕ СРАБОТАЛ: {} — {msg}", card.id));
                             crate::download_log_line(&format!("ИСТОЧНИК НЕ СРАБОТАЛ: {} — {msg}", card.id));
                             if let Some((next_source, next_release)) = attempts.get(idx + 1) {
-                                crate::log_line(&format!("РЕЗЕРВ: {} — {msg}; переключаюсь с GitHub на {} версии {} (SHA-256 {}); целевая папка ещё не изменялась", card.id, next_source.label(), next_release.version, next_release.sha256));
+                                crate::log_line(&format!("РЕЗЕРВ: {} — {msg}; переключаюсь с {} на {} версии {} (SHA-256 {}); целевая папка ещё не изменялась", card.id, candidate_source.label(), next_source.label(), next_release.version, next_release.sha256));
                                 crate::download_log_line(&format!("РЕЗЕРВ: {} — {msg}; следующий источник {}: URL {}, версия {}, SHA-256 {}, размер {}", card.id, next_source.label(), next_release.url, next_release.version, next_release.sha256, next_release.size));
                                 signal_progress(hwnd, |p| { p.source = next_source.label().to_string(); p.url = next_release.url.clone(); p.bytes_done = 0; p.bytes_total = next_release.size; p.percent = Some(0); p.fraction = 0.0; });
                             }
@@ -1501,10 +1566,10 @@ fn install_inner(hwnd: isize, selected: Vec<ProgramCard>, base: &str, tmp: &Path
                 let Some((chosen_source, chosen_release, staged_ver)) = prepared else {
                     return Err(format!("{}: {}", card.id, failures.join("; резерв тоже не сработал — ")));
                 };
-                let from_fallback = chosen_source != *source;
+                let from_fallback = chosen_source != primary_source;
                 let (source, live, staged_ver) = (chosen_source, chosen_release, staged_ver);
                 if from_fallback {
-                    crate::log_line(&format!("ЗАГРУЗКА ИЗ РЕЗЕРВА: {} — GitHub не сработал, {} получен и проверен из {}; версия {}", card.id, if is_self { "exe" } else { "архив" }, source.label(), live.version));
+                    crate::log_line(&format!("ЗАГРУЗКА ИЗ РЕЗЕРВА: {} — {} не сработал, {} получен и проверен из {}; версия {}", card.id, primary_source.label(), if is_self { "exe" } else { "архив" }, source.label(), live.version));
                 }
                 if !is_self && card.is_apk() {
                     crate::log_line(&format!("APK ПОДТВЕРЖДЁН: {} — {staged_ver}, источник {}, файл {}, SHA-256 архива, CRC-32 и размер совпали", card.id, source.label(), card.artifact_name()));
@@ -1709,5 +1774,67 @@ mod tests {
         assert_eq!(restored.speed_bps, 1_500_000);
         assert_eq!(progress_op_code(&restored.op), progress_op_code(&Op::DownloadingProgram));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_release(version: &str, sha: &str, size: u64) -> LiveRelease {
+        LiveRelease { version: version.to_string(), url: format!("https://example.test/{version}.zip"), sha256: sha.to_string(), size }
+    }
+
+    fn test_github_offer(version: &str) -> GitHubOffer {
+        GitHubOffer {
+            repo: "SiaGlobe-dev/Example".to_string(), tag: format!("v{version}"), version: version.to_string(),
+            file_name: "Example.zip".to_string(), url: format!("https://github.com/SiaGlobe-dev/Example/releases/download/v{version}/Example.zip"),
+            sha256: "b".repeat(64), size: 4321, page_url: "https://github.com/SiaGlobe-dev/Example/releases/latest".to_string(),
+        }
+    }
+
+    #[test]
+    fn auto_priority_switches_equal_version_source_and_keeps_backup() {
+        let store = test_release("2.0.0", &"a".repeat(64), 1000);
+        let github = test_github_offer("2.0.0");
+        let (release, source, backup, why) = choose_release(&store, Some(&github), SourcePriority::GitHubFirst);
+        assert_eq!(release.version, "2.0.0");
+        assert_eq!(source, ReleaseSource::GitHub);
+        assert_eq!(backup.as_ref().map(|b| b.0), Some(ReleaseSource::Store));
+        assert!(why.contains("приоритет — GitHub"));
+
+        let (release, source, backup, why) = choose_release(&store, Some(&github), SourcePriority::SiteFirst);
+        assert_eq!(release.version, "2.0.0");
+        assert_eq!(source, ReleaseSource::Store);
+        assert_eq!(backup.as_ref().map(|b| b.0), Some(ReleaseSource::GitHub));
+        assert!(why.contains("приоритет — сайт Sia Store"));
+    }
+
+    #[test]
+    fn newer_version_wins_regardless_of_auto_priority() {
+        let store = test_release("2.0.0", &"a".repeat(64), 1000);
+        let newer_github = test_github_offer("2.1.0");
+        for priority in [SourcePriority::GitHubFirst, SourcePriority::SiteFirst] {
+            let (release, source, backup, _) = choose_release(&store, Some(&newer_github), priority);
+            assert_eq!(release.version, "2.1.0");
+            assert_eq!(source, ReleaseSource::GitHub);
+            let expected = if priority == SourcePriority::GitHubFirst { Some(ReleaseSource::Store) } else { None };
+            assert_eq!(backup.as_ref().map(|b| b.0), expected);
+        }
+
+        let newer_store = test_release("2.2.0", &"a".repeat(64), 1000);
+        let older_github = test_github_offer("2.1.0");
+        let (release, source, backup, _) = choose_release(&newer_store, Some(&older_github), SourcePriority::GitHubFirst);
+        assert_eq!(release.version, "2.2.0");
+        assert_eq!(source, ReleaseSource::Store);
+        assert!(backup.is_none(), "без приоритета сайта старый GitHub не становится резервом");
+        let (release, source, backup, _) = choose_release(&newer_store, Some(&older_github), SourcePriority::SiteFirst);
+        assert_eq!(release.version, "2.2.0");
+        assert_eq!(source, ReleaseSource::Store);
+        assert_eq!(backup.as_ref().map(|b| b.0), Some(ReleaseSource::GitHub));
+    }
+
+    #[test]
+    fn unavailable_github_uses_site_without_backup() {
+        let store = test_release("2.0.0", &"a".repeat(64), 1000);
+        let (release, source, backup, _) = choose_release(&store, None, SourcePriority::GitHubFirst);
+        assert_eq!(release.version, "2.0.0");
+        assert_eq!(source, ReleaseSource::Store);
+        assert!(backup.is_none());
     }
 }

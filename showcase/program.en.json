@@ -3,7 +3,7 @@
   "id": "SiaSetup",
   "lang": "en",
   "title": "SiaSetup — standalone mini-installer for SiaGlobe programs",
-  "summary": "A lightweight native Rust/Win32 installer for SiaGlobe. It opens maximized on a clean white canvas, with the brand SiaGlobe logo in the header and warm LUMA-1-style lines and orange accents. It checks GitHub and Sia Store versions and installs from GitHub with Sia Store as fallback — even on a clean Windows PC without .NET.",
+  "summary": "A lightweight native Rust/Win32 installer for SiaGlobe. It opens maximized on a clean white canvas, with the brand SiaGlobe logo in the header and warm LUMA-1-style lines and orange accents. It compares GitHub and Sia Store versions and automatically chooses source priority from the site ping: near the site it tries Sia Store first, otherwise GitHub — even on a clean Windows PC without .NET.",
   "description": [
     {
       "title": "What it is",
@@ -11,7 +11,7 @@
     },
     {
       "title": "What happens after Install",
-      "text": "The installer checks which dependencies are needed by the selected programs and installs only the missing ones: .NET Desktop Runtime 8 or 10 and WebView2 Runtime. Each selected product is downloaded from GitHub and verified against the trusted SHA-256 of its release. If GitHub is unavailable, lags behind Store or its archive fails verification, SiaSetup automatically downloads the same current release from the fallback Sia Store. When SiaSetup.exe is placed in an arbitrary folder, each bundle is installed into its own SiaSetup-… subfolder, while the running SiaSetup.exe remains the only instance in its original location. It does not copy itself into installed program folders; programs find it by searching parent folders upwards. A running SiaSetup.exe is safely renamed to .old, the verified new version takes its place, and failure triggers a rollback."
+      "text": "The installer checks which dependencies are needed by the selected programs and installs only the missing ones: .NET Desktop Runtime 8 or 10 and WebView2 Runtime. Each selected product is downloaded from the automatically chosen priority source and verified against the trusted SHA-256 of its release. For equal versions SiaSetup tries Sia Store first when the site responds quickly by ICMP, otherwise GitHub. If the preferred source is unavailable or its archive fails verification, the other source is tried automatically. When SiaSetup.exe is placed in an arbitrary folder, each bundle is installed into its own SiaSetup-… subfolder, while the running SiaSetup.exe remains the only instance in its original location. It does not copy itself into installed program folders; programs find it by searching parent folders upwards. A running SiaSetup.exe is safely renamed to .old, the verified new version takes its place, and failure triggers a rollback."
     },
     {
       "title": "Honest progress",
@@ -20,8 +20,8 @@
   ],
   "features": [
     {
-      "title": "GitHub is primary, Sia Store is fallback",
-      "text": "GitHub Releases and the live Store are checked; if GitHub API is rate-limited, version and SHA-256 are read without API from releases/latest/download/SHA256SUMS.txt. Store, GitHub and Installed have separate columns, and the current version is the maximum of the two. When GitHub is not older than Store (including equal versions), its archive is downloaded to avoid loading our site. If GitHub is strictly older, unavailable or its archive fails SHA-256/extraction/version checks, Sia Store is used automatically. On Store TLS failures only official HTTP/IPv4 fallbacks with mandatory SHA-256 verification are used."
+      "title": "Ping-based auto priority: Sia Store or GitHub",
+      "text": "GitHub Releases and the live Store are checked; if GitHub API is rate-limited, version and SHA-256 are read without API from releases/latest/download/SHA256SUMS.txt. Store, GitHub and Installed have separate columns, and the current version is the maximum of the two. SiaSetup sends three ICMP probes to siaplc.ru: if at least two replies arrive and the median RTT is 30 ms or less, Sia Store is tried first for equal versions; otherwise GitHub is first. A subtle line beside the version reads 'Priority: site' or 'Priority: GitHub'. A newer version always beats priority. If the preferred source fails, the other is tried automatically; SHA-256, size, ZIP and VERSIONINFO checks are always enforced. On Store TLS failures only official HTTP/IPv4 fallbacks with mandatory SHA-256 verification are used."
     },
     {
       "title": "Unified smart checkboxes for all six",

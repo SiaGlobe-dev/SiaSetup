@@ -1,7 +1,7 @@
 # MIT License · Copyright (c) 2026 Elena Me, SiaGlobe, SiaPLC. Source: https://siaplc.ru · Part of SIA GLOBE Ecosystem. · MANIFEST-CODE-MIT
 [package]
 name = "SiaSetup"
-version = "0.1.86"
+version = "0.1.87"
 edition = "2021"
 authors = ["Elena Me"]
 license = "MIT"
@@ -19,6 +19,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_GdiPlus",
+  "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinHttp",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",

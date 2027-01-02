@@ -96,6 +96,14 @@ pub enum SelfState {
     UpToDate,
 }
 
+/// Автоматический приоритет загрузки при равных версиях источников.
+/// Его выбирает ICMP-замер до сайта, а не пользовательский переключатель.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourcePriority {
+    GitHubFirst,
+    SiteFirst,
+}
+
 pub struct AppState {
     /// Полный универсальный манифест. Из него при смене набора заново
     /// выбираются программы активного комплекта.
@@ -107,6 +115,12 @@ pub struct AppState {
     pub default_dir: String,
     pub install_dir: String,
     pub lang: Lang,
+    /// Решение автоматического замера сайта: GitHub или Sia Store первым.
+    pub source_priority: SourcePriority,
+    /// Есть ли уже результат замера (до него в окне показывается многоточие).
+    pub priority_checked: bool,
+    /// Медиана RTT сайта siaplc.ru в миллисекундах — для журнала и диагностики.
+    pub site_ping_ms: Option<u32>,
     pub live: BTreeMap<String, LiveRelease>,
     pub github: BTreeMap<String, GitHubLookup>,
     pub checked: Vec<bool>,
@@ -147,7 +161,8 @@ impl AppState {
                installed, catalog_order,
                installed_this_run: Vec::new(),
                self_status: None, self_in_place_updated: false, restarting: false, resumed_after_self_update: false,
-               lang: Lang::Ru, live: BTreeMap::new(), github: BTreeMap::new(), catalog_loading: true,
+               lang: Lang::Ru, source_priority: SourcePriority::GitHubFirst, priority_checked: false, site_ping_ms: None,
+               live: BTreeMap::new(), github: BTreeMap::new(), catalog_loading: true,
                catalog_error: None, catalog_done: 0, catalog_total: 0, installing: false, cancel_requested: false, progress: ProgressState::default(), outcome: Outcome::None }
     }
 

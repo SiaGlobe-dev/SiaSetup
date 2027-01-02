@@ -3,6 +3,7 @@
 mod app;
 mod lang;
 mod model;
+mod priority;
 mod runtime_control;
 mod ui;
 mod winhttp;
