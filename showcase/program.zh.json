@@ -3,15 +3,15 @@
   "id": "SiaSetup",
   "lang": "zh",
   "title": "SiaSetup — SiaGlobe 程序独立迷你安装器",
-  "summary": "使用 Rust/Win32 编写的轻量原生 SiaGlobe 安装器。启动即最大化显示，页眉在白色方块上展示 SiaGlobe 品牌徽标；核对 GitHub 与 Sia Store 版本，优先从 GitHub 下载，Sia Store 作为备用来源——即使干净的 Windows 尚未安装 .NET。",
+  "summary": "使用 Rust/Win32 编写的轻量原生 SiaGlobe 安装器。启动即最大化显示：纯净白色画布，页眉有 SiaGlobe 品牌徽标，暖色分隔线与橙色点缀呈现 LUMA-1 风格。核对 GitHub 与 Sia Store 版本，优先从 GitHub 下载，Sia Store 作为备用来源——即使干净的 Windows 尚未安装 .NET。",
   "description": [
     {
       "title": "这是什么",
-      "text": "SiaSetup 可在没有 .NET 和第三方 DLL 的干净 Windows 上运行。表格第一行是 SiaSetup 本身（Rust · Win32），随后是 SiaPLC 试点五款；显示用途、技术栈、GitHub 与 Sia Store 版本、实际已安装版本和成熟度。程序缺失或版本低于两个来源中的最高版本时智能复选框勾选；全部最新时取消，但仍可手动选择。默认基础文件夹就是用户放置 SiaSetup.exe 的位置。"
+      "text": "SiaSetup 可在没有 .NET 和第三方 DLL 的干净 Windows 上运行。单一窗口采用白色背景，页眉展示 SiaGlobe 徽标：选择套件后，表格显示该套件的程序——用途、技术栈、Sia Store 与 GitHub 版本、已安装版本和就绪度；表格中不显示 SiaSetup 本身。程序缺失或版本低于两个来源中的最高版本时智能复选框勾选；全部最新时取消，但仍可手动选择。套件及其默认文件夹构成安装基础。"
     },
     {
       "title": "点击安装后",
-      "text": "安装器只检查和安装所选程序需要的缺失依赖：.NET Desktop Runtime 8 或 10 与 WebView2 Runtime。每个所选产品从 GitHub 下载，并按其发布的可信 SHA-256 校验。如果 GitHub 不可用、版本落后于 Store 或归档未通过校验，SiaSetup 会自动从备用 Sia Store 下载同一当前版本。SiaSetup 安装到所选文件夹根目录的 SiaSetup.exe，其余程序进入各自的子文件夹。正在运行的 SiaSetup.exe 会安全重命名为 .old，新副本写到原位置，失败则回滚。"
+      "text": "安装器只检查和安装所选程序需要的缺失依赖：.NET Desktop Runtime 8 或 10 与 WebView2 Runtime。每个所选产品从 GitHub 下载，并按其发布的可信 SHA-256 校验。如果 GitHub 不可用、版本落后于 Store 或归档未通过校验，SiaSetup 会自动从备用 Sia Store 下载同一当前版本。当 SiaSetup.exe 位于任意文件夹时，每个套件安装到各自的 SiaSetup-… 子文件夹，而被启动的 SiaSetup.exe 仍是原位置的唯一实例。它不会把自身复制到已安装程序的文件夹；程序会向上级文件夹查找它。正在运行的 SiaSetup.exe 会安全重命名为 .old，经过校验的新版本写到原位置，失败则回滚。"
     },
     {
       "title": "诚实的进度",

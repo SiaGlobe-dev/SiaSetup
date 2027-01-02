@@ -932,34 +932,6 @@ fn path_key(path: &Path) -> String {
         .to_string_lossy().trim_start_matches("\\\\?\\").replace('/', "\\").to_lowercase()
 }
 
-/// Старые версии программ SiaGlobe ищут кнопкой обновления установщик своего
-/// комплекта по прежнему имени. Это не отдельный установщик и не выбор набора:
-/// рядом с единственным SiaSetup.exe кладётся байтовая копия того же
-/// универсального бинарника. Она нужна только как совместимая точка входа.
-fn legacy_launcher_alias(profile: &str) -> Option<&'static str> {
-    match profile {
-        "sys" => Some("SiaSetup-System-Utilities-SiaGlobe.exe"),
-        "user" => Some("SiaSetup-User-Utilities.exe"),
-        "siadesk" => Some("SiaSetup-CORE-SIADESK.exe"),
-        "plc" => Some("SiaSetup-Core-SiaPLC-Applications.exe"),
-        _ => None,
-    }
-}
-
-fn ensure_compatibility_launchers(installed: &Path) {
-    let Some(parent) = installed.parent() else { return; };
-    let profile = lock().bundle_profile.clone();
-    let Some(alias) = legacy_launcher_alias(&profile) else { return; };
-    for name in ["SiaSetup.exe", alias] {
-        let path = parent.join(name);
-        if path_key(&path) == path_key(installed) || path.exists() { continue; }
-        match fs::copy(installed, &path) {
-            Ok(bytes) => crate::log_line(&format!("СОВМЕСТИМОСТЬ: для прежних кнопок обновления создана байтовая копия универсального SiaSetup — \"{}\" ({bytes} байт); набор всё равно выбирается в окне, имя файла ничего не меняет", path.display())),
-            Err(e) => crate::log_line(&format!("СОВМЕСТИМОСТЬ: не удалось создать копию \"{}\" ({e}); единственный SiaSetup.exe уже установлен и работает", path.display())),
-        }
-    }
-}
-
 /// Удалить SiaSetup.exe.old, оставшийся от прошлого самообновления.
 pub fn cleanup_old_self() {
     let Ok(current) = std::env::current_exe() else { return; };
@@ -1043,7 +1015,6 @@ fn install_self_binary(staged: &Path, target: &Path, live: &LiveRelease) -> Resu
             }
         }
         crate::log_line(&format!("САМООБНОВЛЕНИЕ: новая версия {} записана на место запущенного SiaSetup.exe; прежняя копия \"{}\" будет удалена при следующем запуске", live.version, old.display()));
-        ensure_compatibility_launchers(&current);
         return Ok(true);
     }
 
@@ -1057,7 +1028,6 @@ fn install_self_binary(staged: &Path, target: &Path, live: &LiveRelease) -> Resu
         return Err(format!("SiaSetup.exe в целевой папке имеет версию '{after}', ожидалась '{}'", live.version));
     }
     crate::log_line(&format!("УСТАНОВЛЕНО: SiaSetup версия {after}; цель \"{}\"", target.display()));
-    ensure_compatibility_launchers(target);
     Ok(false)
 }
 

@@ -244,7 +244,7 @@ impl Manifest {
         let ids: &[&str] = match profile {
             "plc" => &["SiaPLC-FBD-Mini", "SiaPLC-HMI-Mini", "SiaPLC-Flasher", "SiaPLC-Atlas", "SiaPLC-AiStudio", "SiaPLC-Map"],
             "sys" => &["SiaAI-Status", "SiaBlank", "SiaMirror"],
-            "user" => &["SiaEdit", "SiaTaskRun", "SiaMotion", "SiaMaxStart", "SiaNumLockOn", "SiaZapretYoutube", "SiaScreens", "SiaPogoda", "SiaVolumeControl", "SiaRadioPlayer", "SiaBarClock", "SiaActivityWidget", "SiaTaskClock"],
+            "user" => &["SiaEdit", "SiaTaskRun", "SiaMotion", "SiaMaxStart", "SiaNumLockOn", "SiaZapretYoutube", "SiaScreens", "SiaPogoda", "SiaVolumeControl", "SiaRadioPlayer", "SiaBarClock", "SiaTaskClock"],
             "siadesk" => &["SiaDeskClient", "SiaDeskServer", "SiaDeskService", "SiaDeskAndroid"],
             _ => &[],
         };

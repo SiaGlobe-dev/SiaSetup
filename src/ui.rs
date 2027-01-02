@@ -124,7 +124,9 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF { r as u32 | ((g as u32) << 8) | ((b as 
 fn accent() -> COLORREF { rgb(232, 93, 0) }
 fn accent_hover() -> COLORREF { rgb(196, 78, 0) }
 fn text_dark() -> COLORREF { rgb(36, 27, 20) }
-fn bg_cream() -> COLORREF { rgb(251, 246, 240) }
+/// Чистый белый холст формы. Тёплые линии и подсветки берём из LUMA-1:
+/// белый фон, оранжевый акцент #E85D00, тёплая бумага #FFF8EE, линии #F0DFC4.
+fn page_bg() -> COLORREF { rgb(255, 255, 255) }
 fn self_version_text() -> COLORREF { rgb(19, 107, 58) }
 fn self_version_bg() -> COLORREF { rgb(228, 245, 233) }
 
@@ -189,7 +191,7 @@ fn make_state_checks(dpi: u32) -> Result<isize, String> {
 /// Растеризовать вшитый прозрачный PNG канонического логотипа средствами
 /// GDI+ в небольшой HBITMAP под текущий DPI. Фирменное правило: логотип
 /// SiaGlobe всегда на белом фоне, поэтому прозрачный эталон кладётся на
-/// белую подложку (не на синий и не на кремовый фон окна).
+/// белую подложку (не на синий и не на цветной фон окна).
 /// Возвращает HBITMAP и координаты/размер в физических пикселях.
 fn make_logo_bitmap(dpi: u32) -> Result<(isize, i32, i32, i32), String> {
     unsafe {
@@ -267,7 +269,7 @@ fn init_gdi(hwnd: HWND) -> Result<(), String> {
         let checks = make_state_checks(dpi)?;
         let (logo, logo_x, logo_y, logo_size) = make_logo_bitmap(dpi)?;
         let body_px = 18;
-        let g = Gdi { title: mk(29, 700)?, body: mk(body_px, 400)?, small: mk(15, 400)?, tiny: mk(12, 600)?, log: mk(explanatory_px(body_px), 400)?, bold: mk(19, 700)?, bg: CreateSolidBrush(bg_cream()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks, check_size: ((24.0 * dpi as f32 / 96.0).round() as i32).max(24), logo, logo_x, logo_y, logo_size };
+        let g = Gdi { title: mk(29, 700)?, body: mk(body_px, 400)?, small: mk(15, 400)?, tiny: mk(12, 600)?, log: mk(explanatory_px(body_px), 400)?, bold: mk(19, 700)?, bg: CreateSolidBrush(page_bg()) as isize, white: CreateSolidBrush(rgb(255,255,255)) as isize, checks, check_size: ((24.0 * dpi as f32 / 96.0).round() as i32).max(24), logo, logo_x, logo_y, logo_size };
         if g.bg == 0 || g.white == 0 { return Err("не создать кисти GDI".to_string()); }
         let _ = GDI.set(g);
     }
@@ -1083,7 +1085,7 @@ fn draw_status_panel(d: *mut DRAWITEMSTRUCT) {
     let d = unsafe { &*d };
     unsafe {
         let brush = CreateSolidBrush(rgb(255, 255, 255));
-        let pen = CreatePen(PS_INSIDEFRAME, px(1).max(1), rgb(229, 221, 211));
+        let pen = CreatePen(PS_INSIDEFRAME, px(1).max(1), rgb(240, 223, 196));
         let old_brush = SelectObject(d.hDC, brush as HGDIOBJ);
         let old_pen = SelectObject(d.hDC, pen as HGDIOBJ);
         RoundRect(d.hDC, d.rcItem.left, d.rcItem.top, d.rcItem.right, d.rcItem.bottom, px(10), px(10));
@@ -1122,7 +1124,7 @@ fn draw_log_button(d: *mut DRAWITEMSTRUCT) {
     let d = unsafe { &*d };
     let selected = (d.itemState & 0x10) != 0; // ODS_SELECTED
     unsafe {
-        let background = CreateSolidBrush(if selected { rgb(255, 232, 214) } else { rgb(255, 255, 255) });
+        let background = CreateSolidBrush(if selected { rgb(255, 240, 230) } else { rgb(255, 255, 255) });
         let border = CreatePen(PS_INSIDEFRAME, px(1).max(1), accent());
         let old_brush = SelectObject(d.hDC, background as HGDIOBJ);
         let old_pen = SelectObject(d.hDC, border as HGDIOBJ);
@@ -1165,7 +1167,7 @@ fn draw_maturity_bar(hdc: HDC, left: i32, top: i32, maturity: &str) {
         let (percent, color) = maturity_percent(maturity);
         let width = px(60);
         let height = px(9);
-        let track = CreateSolidBrush(rgb(229, 221, 211));
+        let track = CreateSolidBrush(rgb(240, 223, 196));
         let full = RECT { left, top, right: left + width, bottom: top + height };
         FillRect(hdc, &full, track);
         DeleteObject(track as HGDIOBJ);
@@ -1186,7 +1188,7 @@ fn draw_dependencies_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW, rr: RECT) -> LRE
         let list = ctrl(hwnd, ID_LIST);
         let hdc = (*cd).nmcd.hdc;
         let g = gdi();
-        let tint = CreateSolidBrush(rgb(249, 245, 239));
+        let tint = CreateSolidBrush(rgb(255, 248, 238));
         FillRect(hdc, &rr, tint);
         DeleteObject(tint as HGDIOBJ);
         let (lang_now, deps) = {
@@ -1236,7 +1238,7 @@ fn draw_dependencies_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW, rr: RECT) -> LRE
         }
         SelectObject(hdc, old_bold);
         SelectObject(hdc, old_font);
-        let line = CreateSolidBrush(rgb(229, 221, 211));
+        let line = CreateSolidBrush(rgb(240, 223, 196));
         let sep = RECT { left: rr.left, top: rr.bottom - px(1).max(1), right: rr.right, bottom: rr.bottom };
         FillRect(hdc, &sep, line);
         DeleteObject(line as HGDIOBJ);
@@ -1327,7 +1329,7 @@ fn draw_list_row(hwnd: HWND, cd: *const NMLVCUSTOMDRAW) -> LRESULT {
             x += *width;
         }
         SelectObject(hdc, old_font);
-        let line = CreateSolidBrush(rgb(229, 221, 211));
+        let line = CreateSolidBrush(rgb(240, 223, 196));
         let sep = RECT { left: rr.left, top: rr.bottom - px(1).max(1), right: rr.right, bottom: rr.bottom };
         FillRect(hdc, &sep, line);
         DeleteObject(line as HGDIOBJ);
@@ -1607,7 +1609,7 @@ pub fn run_ui() -> Result<(), String> {
     }
     init_common_controls();
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let brush_bg = unsafe { CreateSolidBrush(bg_cream()) };
+    let brush_bg = unsafe { CreateSolidBrush(page_bg()) };
     let (initial_programs, default_dir, initial_lang, initial_profile) = { let s = crate::shared().lock().unwrap_or_else(|e| e.into_inner()); (s.manifest.programs.clone(), s.default_dir.clone(), s.lang, s.bundle_profile.clone()) };
     if CLASS_REGISTERED.set(()).is_ok() {
         let class_name = wide("SiaSetupWindow");

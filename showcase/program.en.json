@@ -3,15 +3,15 @@
   "id": "SiaSetup",
   "lang": "en",
   "title": "SiaSetup — standalone mini-installer for SiaGlobe programs",
-  "summary": "A lightweight native Rust/Win32 installer for SiaGlobe. It opens maximized across the screen, shows the brand SiaGlobe logo on a white square in the header, checks GitHub and Sia Store versions and installs from GitHub with Sia Store as fallback — even on a clean Windows PC without .NET.",
+  "summary": "A lightweight native Rust/Win32 installer for SiaGlobe. It opens maximized on a clean white canvas, with the brand SiaGlobe logo in the header and warm LUMA-1-style lines and orange accents. It checks GitHub and Sia Store versions and installs from GitHub with Sia Store as fallback — even on a clean Windows PC without .NET.",
   "description": [
     {
       "title": "What it is",
-      "text": "SiaSetup runs on a clean Windows installation without .NET or third-party DLLs. The table starts with SiaSetup itself (Rust · Win32), followed by the pilot SiaPLC five. It shows purpose, stack, GitHub and Sia Store versions, the version actually installed and maturity. The smart checkbox is checked when a program is missing or older than the highest version from either source; when everything is current it is cleared but remains manually selectable. The default base folder is where the user put SiaSetup.exe."
+      "text": "SiaSetup runs on a clean Windows installation without .NET or third-party DLLs. Its single window is a white-background installer with the SiaGlobe logo in the header: choose a bundle and the table shows its programs — purpose, stack, Sia Store and GitHub versions, installed version and readiness. SiaSetup itself has no row in the table. The smart checkbox is checked when a program is missing or older than the highest version from either source; when everything is current it is cleared but remains manually selectable. The bundles and their default folders provide the installation base."
     },
     {
       "title": "What happens after Install",
-      "text": "The installer checks which dependencies are needed by the selected programs and installs only the missing ones: .NET Desktop Runtime 8 or 10 and WebView2 Runtime. Each selected product is downloaded from GitHub and verified against the trusted SHA-256 of its release. If GitHub is unavailable, lags behind Store or its archive fails verification, SiaSetup automatically downloads the same current release from the fallback Sia Store. SiaSetup is placed in the selected folder root as SiaSetup.exe; the other programs go into their own subfolders. A running SiaSetup.exe is safely renamed to .old, the new copy takes its place, and failure triggers a rollback."
+      "text": "The installer checks which dependencies are needed by the selected programs and installs only the missing ones: .NET Desktop Runtime 8 or 10 and WebView2 Runtime. Each selected product is downloaded from GitHub and verified against the trusted SHA-256 of its release. If GitHub is unavailable, lags behind Store or its archive fails verification, SiaSetup automatically downloads the same current release from the fallback Sia Store. When SiaSetup.exe is placed in an arbitrary folder, each bundle is installed into its own SiaSetup-… subfolder, while the running SiaSetup.exe remains the only instance in its original location. It does not copy itself into installed program folders; programs find it by searching parent folders upwards. A running SiaSetup.exe is safely renamed to .old, the verified new version takes its place, and failure triggers a rollback."
     },
     {
       "title": "Honest progress",
